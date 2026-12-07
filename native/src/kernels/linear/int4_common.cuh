@@ -731,8 +731,6 @@ struct SmemMain {
   alignas(128) std::int8_t A[3][kBM * kBK];
   alignas(128) std::int8_t B_s8[2][kBN * kBK];
   alignas(128) uint4 B_raw[2][kThreads];
-  alignas(128) __half sA[3][kBM];
-  alignas(128) __half sB[3][kBN];
 };
 
 __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr, bool pred) {
@@ -826,18 +824,7 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
     cp_async_l2(&sm.B_raw[0][tid], q_w + wide_off(br0, K >> 1, k_col), (vmask & 4u) != 0);
     cp_async_l2(&sm.B_raw[1][tid], q_w + wide_off(br1, K >> 1, k_col), (vmask & 8u) != 0);
   };
-  auto issue_scales = [&](int g, int sst) {
-    if (tid < 16) {
-      const int r = tid * 8;
-      const bool pred = (bm + r) < M;
-      cp_async_l2(&sm.sA[sst][r], s_x + wide_off(g, s_x_stride, pred ? (bm + r) : 0), pred);
-    } else if (tid < 48) {
-      const int r = (tid - 16) * 8;
-      const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, N >> 1, r);
-      const int gr = map_n_row<IsDualSwiGLU>(bn, N >> 1, r);
-      cp_async_l2(&sm.sB[sst][r], w_scale + wide_off(g, N, pred ? gr : 0), pred);
-    }
-  };
+  auto issue_scales = [&](int, int) {};
   auto unpack_b_half = [&](int half, std::int8_t* dstB) {
     const int bs8_0a = swizzle64_offset(tid >> 1, (tid & 1) * 2) + (half ? 8192 : 0);
     const uint4 u = sm.B_raw[half][tid];
@@ -885,13 +872,24 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       const int wm = (tid >> 7) & 1, wn = (tid >> 5) & 3;
       const int gid = (tid & 31) >> 2, t4 = tid & 3;
       const int p0 = p_ni2 * 2, p1 = p0 + 1;
-      const __half2 sw0 = *reinterpret_cast<const __half2*>(&sm.sB[sst][warp_n_base<IsDualSwiGLU>(wn, p0) + t4 * 2]);
-      const __half2 sw1 = *reinterpret_cast<const __half2*>(&sm.sB[sst][warp_n_base<IsDualSwiGLU>(wn, p1) + t4 * 2]);
+      // Scales read directly from global memory (sA/sB buffers removed to fit
+      // Turing's 64 KB dynamic shared-memory limit).
+      const int ib0 = warp_n_base<IsDualSwiGLU>(wn, p0) + t4 * 2;
+      const int ib1 = warp_n_base<IsDualSwiGLU>(wn, p1) + t4 * 2;
+      auto wsc = [&](int idx) -> __half {
+        if (!valid_n_row<IsDualSwiGLU>(bn, N, N >> 1, idx)) return __float2half(0.f);
+        return w_scale[wide_off(g, N, std::size_t(map_n_row<IsDualSwiGLU>(bn, N >> 1, idx)))];
+      };
+      auto xsc = [&](int idx) -> __half {
+        return (bm + idx < M) ? s_x[wide_off(g, s_x_stride, std::size_t(bm + idx))] : __float2half(0.f);
+      };
+      const __half2 sw0 = __halves2half2(wsc(ib0), wsc(ib0 + 1));
+      const __half2 sw1 = __halves2half2(wsc(ib1), wsc(ib1 + 1));
 #pragma unroll
       for (int mi = 0; mi < 4; ++mi) {
         const int r0 = wm * 64 + mi * 16 + gid;
-        const __half2 s0 = __half2half2(sm.sA[sst][r0]);
-        const __half2 s1 = __half2half2(sm.sA[sst][r0 + 8]);
+        const __half2 s0 = __half2half2(xsc(r0));
+        const __half2 s1 = __half2half2(xsc(r0 + 8));
         acc_h2[mi][p0][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p0][0]), i32_div1024(d[mi][p0][1])), sw0), s0, acc_h2[mi][p0][0]);
         acc_h2[mi][p0][1] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p0][2]), i32_div1024(d[mi][p0][3])), sw0), s1, acc_h2[mi][p0][1]);
         acc_h2[mi][p1][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p1][0]), i32_div1024(d[mi][p1][1])), sw1), s0, acc_h2[mi][p1][0]);
@@ -1196,7 +1194,7 @@ __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const floa
             *reinterpret_cast<const uint4*>(sC + r * kLD + c);
     }
   } else {
-    constexpr int kLD = kBN + 8;
+    constexpr int kLD = kBN;
     const int warp_n = bn + wn * 64;
     const int lane = tid & 31;
     store_plain_smem<kLD, HasBias>(acc, bias, sC, wm * 64, warp_n, wn, gid, t4, N);

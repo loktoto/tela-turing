@@ -14,7 +14,7 @@ struct SmemSvd {
 };
 
 struct SmemEpilogue {
-  alignas(128) __nv_bfloat16 buf[kBM * (kBN + 8)];
+  alignas(128) __nv_bfloat16 buf[kBM * kBN];
 };
 
 union SmemUnion {
@@ -24,7 +24,8 @@ union SmemUnion {
 };
 
 constexpr std::size_t kSmemBytes = sizeof(SmemUnion);
-static_assert(kSmemBytes == 67840 && kSmemBytes <= 101376);
+// Turing (sm_75) caps dynamic shared memory at 65536 B; keep the union within it.
+static_assert(kSmemBytes <= 65536);
 
 struct GemmArgs {
   const std::int8_t* q_x;
