@@ -7,3 +7,11 @@ build*/
 __pycache__/
 
 .env
+
+# sm_75 / local build artifacts
+*.obj
+*.pdb
+*.ilk
+*.exe
+CMakeUserPresets.json
+.vs/
