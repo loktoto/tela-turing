@@ -350,6 +350,7 @@ constexpr int smem_bytes_for =
 template <int D, int warps>
 constexpr int min_ctas_for = (D == 64) ? 2 : ((D == 72 && warps == 8) ? 1 : (warps == 4 ? 2 : 1));
 
+#ifndef H3_TURING_NAIVE
 template <int D, int warps, bool is_causal, class T>
 __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
   using Tr = Traits<T>;
@@ -616,7 +617,114 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
   }
 }
+#endif  // H3_TURING_NAIVE
 
+#ifdef H3_TURING_NAIVE
+// ---------------------------------------------------------------------------
+// Turing (sm_75) scalar flash-attention fallback. prepare_kernel above already
+// applied norm + rope + kv_out, so q/k/v here are final. Supports GQA, causal /
+// full masks, segment (varlen) boundaries and a cached prefix.
+// ---------------------------------------------------------------------------
+constexpr int k_naive_warps = 4;
+constexpr int k_naive_max_chunks = 8;  // head_dim <= 256
+
+__device__ __forceinline__ float n_to_f(__half x) { return __half2float(x); }
+__device__ __forceinline__ float n_to_f(__nv_bfloat16 x) { return __bfloat162float(x); }
+
+template <class T>
+__global__ void __launch_bounds__(k_naive_warps * 32) attend_naive(const Args a) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int i = blockIdx.x * k_naive_warps + warp;
+  const int h = blockIdx.y;
+  if (i >= a.rows) return;
+  const int D = a.head_dim;
+  const int kv_h = h / (a.q_heads / a.kv_heads);
+
+  int seg_begin = 0, seg_end = a.rows;
+  if (a.segments != nullptr && a.segment_count > 1) {
+    for (int s = 0; s < a.segment_count; ++s) {
+      if (i >= a.segments[s] && i < a.segments[s + 1]) {
+        seg_begin = a.segments[s];
+        seg_end = a.segments[s + 1];
+        break;
+      }
+    }
+  }
+  const int ql = i - seg_begin;
+  const int seg_len = seg_end - seg_begin;
+  const bool causal = (a.mask == Mask::causal);
+  const int prefix_rows = (causal && a.prefix != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
+
+  const T* qbase = reinterpret_cast<const T*>(a.q);
+  const T* kbase = reinterpret_cast<const T*>(a.k);
+  const T* vbase = reinterpret_cast<const T*>(a.v);
+  const T* pbase = reinterpret_cast<const T*>(a.prefix);
+
+  const int nk = (D + 31) / 32;
+  float qv[k_naive_max_chunks];
+#pragma unroll
+  for (int k = 0; k < k_naive_max_chunks; ++k) qv[k] = 0.f;
+  for (int k = 0; k < nk; ++k) {
+    const int d = lane + 32 * k;
+    if (d < D) qv[k] = n_to_f(qbase[std::size_t(i) * a.row_stride + std::size_t(h) * a.head_stride + d]);
+  }
+
+  float acc[k_naive_max_chunks];
+#pragma unroll
+  for (int k = 0; k < k_naive_max_chunks; ++k) acc[k] = 0.f;
+  const float scale = rsqrtf(float(D)) * 1.4426950408889634f;
+  float m = -INFINITY, l = 0.f;
+
+  auto step_row = [&](const T* krow, const T* vrow) {
+    float dot = 0.f;
+    for (int k = 0; k < nk; ++k) {
+      const int d = lane + 32 * k;
+      if (d < D) dot += qv[k] * n_to_f(krow[d]);
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    const float s = dot * scale;
+    const float mn = fmaxf(m, s);
+    const float alpha = exp2f(m - mn);
+    const float p = exp2f(s - mn);
+    m = mn;
+    l = l * alpha + p;
+    for (int k = 0; k < nk; ++k) {
+      const int d = lane + 32 * k;
+      if (d < D) acc[k] = acc[k] * alpha + p * n_to_f(vrow[d]);
+    }
+  };
+
+  for (int j = 0; j < prefix_rows; ++j) {
+    const T* krow = pbase + std::size_t(kv_h) * prefix_rows * D + std::size_t(j) * D;
+    const T* vrow = pbase + std::size_t(a.kv_heads + kv_h) * prefix_rows * D + std::size_t(j) * D;
+    step_row(krow, vrow);
+  }
+  const int seg_keys = causal ? (ql + 1) : seg_len;
+  for (int j = 0; j < seg_keys; ++j) {
+    const T* krow = kbase + std::size_t(seg_begin + j) * a.row_stride + std::size_t(kv_h) * a.head_stride;
+    const T* vrow = vbase + std::size_t(seg_begin + j) * a.row_stride + std::size_t(kv_h) * a.head_stride;
+    step_row(krow, vrow);
+  }
+
+  const float inv = (l > 0.f) ? (1.f / l) : 0.f;
+  __nv_bfloat16* dst = a.out + std::size_t(i) * (a.q_heads * D) + std::size_t(h) * D;
+  for (int k = 0; k < nk; ++k) {
+    const int d = lane + 32 * k;
+    if (d < D) dst[d] = __float2bfloat16(acc[k] * inv);
+  }
+}
+
+template <int D, int warps, bool is_causal, class T>
+void launch_attend(const Args& a, cudaStream_t stream) {
+  (void)D;
+  (void)warps;
+  (void)is_causal;
+  const dim3 grid((a.rows + k_naive_warps - 1) / k_naive_warps, a.q_heads);
+  attend_naive<T><<<grid, k_naive_warps * 32, 0, stream>>>(a);
+  CUDA_CHECK(cudaGetLastError());
+}
+#else
 template <int D, int warps, bool is_causal, class T>
 void launch_attend(const Args& a, cudaStream_t stream) {
   constexpr int bytes = smem_bytes_for<D, warps>;
@@ -629,6 +737,7 @@ void launch_attend(const Args& a, cudaStream_t stream) {
   attend_kernel<D, warps, is_causal, T><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
   CUDA_CHECK(cudaGetLastError());
 }
+#endif  // H3_TURING_NAIVE
 
 template <int D, class T>
 void run_for_dim(const Args& a, cudaStream_t stream) {

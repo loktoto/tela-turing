@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/mma_emul.cuh"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/find_mod.cuh"
@@ -299,17 +300,41 @@ __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict_
   }
 }
 
-__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
-  const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  const int src_size = pred ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr), "l"(gmem_ptr), "r"(src_size));
+// sm_75 fallback: synchronous predicated 16-byte global->shared copy.
+__device__ __forceinline__ void h3_sync_copy16_pred(std::uint32_t smem_addr, const void* gmem, bool pred) {
+  if (pred) {
+    const uint4 v = *static_cast<const uint4*>(gmem);
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(smem_addr), "r"(v.x), "r"(v.y), "r"(v.z),
+                 "r"(v.w)
+                 : "memory");
+  } else {
+    asm volatile("st.shared.v4.u32 [%0], {%1,%1,%1,%1};" ::"r"(smem_addr), "r"(0u) : "memory");
+  }
 }
 
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
+  const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const int src_size = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr), "l"(gmem_ptr), "r"(src_size));
+#else
+  h3_sync_copy16_pred(smem_addr, gmem_ptr, pred);
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n");
+#endif
+}
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#else
+  (void)0;
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x2(std::uint32_t& r0, std::uint32_t& r1, const void* smem_ptr) {
@@ -331,56 +356,91 @@ __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int3
                                                             std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
                                                             std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
                                                             std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const std::int32_t z = 0;
   asm volatile(
       "mma.sync.aligned.m16n8k64.row.col.satfinite.s32.s4.s4.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
       : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+#else
+  std::int32_t dd[4] = {0, 0, 0, 0};
+  const std::uint32_t aa[4] = {a0, a1, a2, a3};
+  h3::mma_emul::mma_s4_m16n8k64(dd, aa, b0, b1);
+  d0 = dd[0]; d1 = dd[1]; d2 = dd[2]; d3 = dd[3];
+#endif
 }
 
 __device__ __forceinline__ void mma_s4_m16n8k64_acc(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
                                                            std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
                                                            std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
                                                            std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k64.row.col.satfinite.s32.s4.s4.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  std::int32_t dd[4] = {d0, d1, d2, d3};
+  const std::uint32_t aa[4] = {a0, a1, a2, a3};
+  h3::mma_emul::mma_s4_m16n8k64(dd, aa, b0, b1);
+  d0 = dd[0]; d1 = dd[1]; d2 = dd[2]; d3 = dd[3];
+#endif
 }
 
 __device__ __forceinline__ void mma_bf16_m16n8k16(float& d0, float& d1, float& d2, float& d3,
                                                          std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
                                                          std::uint32_t a3, std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  float dd[4] = {d0, d1, d2, d3};
+  const std::uint32_t aa[4] = {a0, a1, a2, a3};
+  h3::mma_emul::mma_f16_m16n8k16<true>(dd, aa, b0, b1);
+  d0 = dd[0]; d1 = dd[1]; d2 = dd[2]; d3 = dd[3];
+#endif
 }
 
 __device__ __forceinline__ void mma_s8_m16n8k32_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
                                                      std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
                                                      std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
                                                      std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const std::int32_t z = 0;
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
       : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+#else
+  std::int32_t dd[4] = {0, 0, 0, 0};
+  const std::uint32_t aa[4] = {a0, a1, a2, a3};
+  h3::mma_emul::mma_s8_m16n8k32<false, false>(dd, aa, b0, b1);
+  d0 = dd[0]; d1 = dd[1]; d2 = dd[2]; d3 = dd[3];
+#endif
 }
 
 __device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
                                                     std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
                                                     std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
                                                     std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  std::int32_t dd[4] = {d0, d1, d2, d3};
+  const std::uint32_t aa[4] = {a0, a1, a2, a3};
+  h3::mma_emul::mma_s8_m16n8k32<false, false>(dd, aa, b0, b1);
+  d0 = dd[0]; d1 = dd[1]; d2 = dd[2]; d3 = dd[3];
+#endif
 }
 
 __device__ __forceinline__ void unpack_s4x8_to_s8x8_x16(std::uint32_t w, std::uint32_t& out_lo,
@@ -589,10 +649,15 @@ __device__ __noinline__ void quantize_and_lora_down_256(std::uint8_t* smem_raw, 
     const int idx = tid + i * 256, r = idx >> 4, c = (idx & 15) << 3;
     const std::uint32_t a0 = static_cast<std::uint32_t>(__cvta_generic_to_shared(&sL0[swz_bf16_128(r, c)]));
     const std::uint32_t a1 = static_cast<std::uint32_t>(__cvta_generic_to_shared(&sL1[swz_bf16_128(r, c)]));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(a0),
                  "l"(fc2_lora_down + std::size_t(r) * N_half + bn_grp + c));
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(a1),
                  "l"(fc2_lora_down + std::size_t(r) * N_half + bn_grp + 128 + c));
+#else
+    h3_sync_copy16_pred(a0, fc2_lora_down + std::size_t(r) * N_half + bn_grp + c, true);
+    h3_sync_copy16_pred(a1, fc2_lora_down + std::size_t(r) * N_half + bn_grp + 128 + c, true);
+#endif
   }
   cp_async_commit();
 
@@ -672,8 +737,12 @@ struct SmemMain {
 
 __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr, bool pred) {
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int src_size = pred ? 16 : 0;
   asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(addr), "l"(gmem_ptr), "r"(src_size));
+#else
+  h3_sync_copy16_pred(addr, gmem_ptr, pred);
+#endif
 }
 
 __device__ __forceinline__ float i32_div1024(std::int32_t d) {

@@ -115,6 +115,11 @@ add_library(h3_kernels STATIC ${_h3_kernel_sources})
 target_link_libraries(h3_kernels PUBLIC h3_core CUDA::cublasLt)
 target_include_directories(h3_kernels SYSTEM PRIVATE third_party/cutlass/include)
 h3_apply_warnings(h3_kernels)
+# Turing (sm_75) has no cp.async / m16n8k16/32/64 / bf16-mma. Route attention
+# kernels through scalar fallbacks when sm_75 is part of the build.
+if("75" IN_LIST _h3_archs)
+  target_compile_definitions(h3_kernels PRIVATE H3_TURING_NAIVE)
+endif()
 if(_h3_kernel_120a_sources AND H3_HAS_SM120A_ENABLED)
   add_library(h3_kernels_120a OBJECT ${_h3_kernel_120a_sources})
   target_include_directories(h3_kernels_120a PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)

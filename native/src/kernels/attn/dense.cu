@@ -13,6 +13,84 @@
 #include <type_traits>
 
 namespace h3::attn {
+#ifdef H3_TURING_NAIVE
+// ---------------------------------------------------------------------------
+// Turing (sm_75) scalar attention fallback.
+// No tensor cores / bf16 mma / cp.async. Reads bf16 Q/K/V directly.
+// Mirrors the optimized kernel's contract: out[e*(heads*128)+h*128+d], with
+// e = order[h*rows + r], and keys = token rows [0, rows).
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr int k_hd = 128;
+constexpr float k_scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+constexpr int k_naive_warps = 4;
+
+__global__ void __launch_bounds__(k_naive_warps * 32)
+attend_dense_naive(const Source src, const std::int32_t* order, int rows, int heads, __nv_bfloat16* out) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int r = blockIdx.x * k_naive_warps + warp;
+  const int h = blockIdx.y;
+  if (r >= rows) return;
+  const int e = order ? order[std::size_t(h) * rows + r] : r;
+  if (e < 0 || e >= src.queries) return;
+
+  float q[4];
+  load_head_row(src.q, src.q_norm, src, e, h, lane, q);
+
+  float m = -INFINITY, l = 0.f;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int k = 0; k < rows; ++k) {
+    float kk[4];
+    load_head_row(src.k, src.k_norm, src, k, h, lane, kk);
+    float dot = q[0] * kk[0] + q[1] * kk[1] + q[2] * kk[2] + q[3] * kk[3];
+#pragma unroll
+    for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    const float s = dot * k_scale_log2;
+    const float m_new = fmaxf(m, s);
+    const float alpha = exp2f(m - m_new);
+    const float p = exp2f(s - m_new);
+    m = m_new;
+    l = l * alpha + p;
+    float v[4];
+    unpack_bf16x4(l2::load_u32x2_cs(src.v + std::size_t(k) * src.row_stride + h * src.head_stride + 4 * lane), v);
+    acc[0] = acc[0] * alpha + p * v[0];
+    acc[1] = acc[1] * alpha + p * v[1];
+    acc[2] = acc[2] * alpha + p * v[2];
+    acc[3] = acc[3] * alpha + p * v[3];
+  }
+  const float inv = 1.f / l;
+  __nv_bfloat16* dst = out + std::size_t(e) * (heads * k_hd) + h * k_hd + 4 * lane;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) dst[i] = __float2bfloat16(acc[i] * inv);
+}
+
+}  // namespace
+
+Shape pick_shape(Path, const Device&) { return Shape{1, 1}; }
+
+#if !defined(H3_HAVE_SM120_ARCH)
+Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
+void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a Blackwell sm_120/sm_121 build");
+}
+void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
+                        __nv_bfloat16*, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a Blackwell sm_120/sm_121 build");
+}
+void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a Blackwell sm_120/sm_121 build");
+}
+#endif
+
+void run_dense(Path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands&,
+               Shape, __nv_bfloat16* out, cudaStream_t stream) {
+  const dim3 grid((rows + k_naive_warps - 1) / k_naive_warps, heads);
+  attend_dense_naive<<<grid, k_naive_warps * 32, 0, stream>>>(src, order, rows, heads, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+#else
 namespace {
 
 constexpr int k_bytes = tile * head_dim;
@@ -709,4 +787,5 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
   }
 }
 
+#endif  // H3_TURING_NAIVE
 }
