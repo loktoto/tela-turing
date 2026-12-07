@@ -68,7 +68,7 @@ endif()
 # Turing (sm_75) builds inline the MMA emulation; ptxas can run out of memory at
 # -O3 on the heaviest translation units (int4_quant). -O1 keeps it bounded.
 if("75" IN_LIST _h3_archs)
-  add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xptxas;-O1>")
+  add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-O1>")
 endif()
 
 function(h3_apply_warnings target)
