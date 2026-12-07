@@ -44,3 +44,16 @@ bf16 m16n8k16: PASS (0/128 mismatches)
 - Correctness-first: each MMA becomes hundreds of warp shuffles (slow).
 - Assumes warp-uniform (all 32 lanes active) MMA calls.
 - A native `m8n8k16.s8` / `m8n8k32.s4` path is the intended speed-up.
+
+## Known blocker (sm_75)
+
+The `w4a8` GEMM kernel (`native/src/kernels/linear/w4a8_gemm.cu`) needs
+`static_assert(kSmemBytes == 67840)` bytes of dynamic shared memory, but
+Turing caps `cudaDevAttrMaxSharedMemoryPerBlockOptin` at **65536** bytes
+(measured on RTX 2080 Ti). The kernel therefore fails at
+`cudaFuncSetAttribute(..., MaxDynamicSharedMemorySize, 67840)` with
+`invalid argument`, after models load and the prompt is encoded.
+
+A render needs one of:
+- reduce the GEMM tile / pipeline stages so smem <= 65536 (correctness risk), or
+- a dedicated low-smem sm_75 GEMM fallback.
