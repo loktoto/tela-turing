@@ -65,6 +65,12 @@ if(_h3_120a_archs AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
   set(H3_HAS_SM120A_ENABLED ON)
 endif()
 
+# Turing (sm_75) builds inline the MMA emulation; ptxas can run out of memory at
+# -O3 on the heaviest translation units (int4_quant). -O1 keeps it bounded.
+if("75" IN_LIST _h3_archs)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xptxas;-O1>")
+endif()
+
 function(h3_apply_warnings target)
   get_target_property(_type ${target} TYPE)
   if(_type STREQUAL "INTERFACE_LIBRARY")
