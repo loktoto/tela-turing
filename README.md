@@ -57,6 +57,7 @@ Expected: `ALL PASS`.
 
 - [x] sm_75 build (all CUDA translation units compile)
 - [x] MMA emulation numerically validated
+- [x] `tela.exe` runs on RTX 2080 Ti (`tela doctor` exit 0, cc 75)
 - [ ] end-to-end render verified on RTX 20xx
 - [ ] native Turing tensor-core path (`m8n8k16.s8` / `m8n8k32.s4`) for speed
 
