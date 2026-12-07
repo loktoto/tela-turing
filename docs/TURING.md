@@ -47,13 +47,22 @@ bf16 m16n8k16: PASS (0/128 mismatches)
 
 ## Known blocker (sm_75)
 
-The `w4a8` GEMM kernel (`native/src/kernels/linear/w4a8_gemm.cu`) needs
-`static_assert(kSmemBytes == 67840)` bytes of dynamic shared memory, but
-Turing caps `cudaDevAttrMaxSharedMemoryPerBlockOptin` at **65536** bytes
-(measured on RTX 2080 Ti). The kernel therefore fails at
-`cudaFuncSetAttribute(..., MaxDynamicSharedMemorySize, 67840)` with
-`invalid argument`, after models load and the prompt is encoded.
+Turing caps `cudaDevAttrMaxSharedMemoryPerBlockOptin` at **65536 bytes**
+(measured on RTX 2080 Ti). These w4a8/int4 kernels are tiled for sm_86's
+~100 KB budget and exceed it:
 
-A render needs one of:
-- reduce the GEMM tile / pipeline stages so smem <= 65536 (correctness risk), or
-- a dedicated low-smem sm_75 GEMM fallback.
+| kernel | dynamic smem | fits 64 KB |
+|---|---|---|
+| `w4a8_gemm` | 65536 (after patch) | yes |
+| `w4a8_swiglu` | 98688 | **no** |
+| `int4_gemm` | 99840 | **no** |
+| `int4_swiglu` | 99584 | **no** |
+| `int4_quant` | 98304 | **no** |
+
+`w4a8_gemm` was reduced to 65536 by removing the `sA`/`sB` scale buffers
+(scales read from global) and the epilogue `+8` padding. The render then
+fails on the next kernel, `w4a8_swiglu` (98,688 B), which is the DiT MLP
+SwiGLU-quantize step (`linear.cpp: Kind::w4a8 -> multiply_swiglu`).
+
+Fitting these needs the tile sizes (`kBM`/`kBN`) halved for sm_75, which
+touches the MMA microkernel loops and epilogue — a redesign, not a flag.
