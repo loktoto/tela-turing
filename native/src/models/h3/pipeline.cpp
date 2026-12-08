@@ -692,7 +692,24 @@ class H3Pipeline final : public engine::Pipeline {
         prep_guard = ensure_codecs().prefetch(stages, dit_streaming ? 2 : 4);
       }
     }
-    model::Result dit_result = run_dit(s, in, stream, out);
+    model::Result dit_result;
+    for (int attempt = 0;; ++attempt) {
+      dit_result = run_dit(s, in, stream, out);
+      // sm_75: a rare transient upload race can poison the conditioning, which makes every
+      // latent non-finite. Re-encode once instead of writing a black clip.
+      if (in.request || attempt >= 1) break;
+      const std::size_t vf = std::min<std::size_t>(s.request.video.size(), dit_result.video.size());
+      bool poisoned = false;
+      for (std::size_t i = 0; i < vf; ++i) {
+        if (!std::isfinite(dit_result.video[i])) {
+          poisoned = true;
+          break;
+        }
+      }
+      if (!poisoned) break;
+      h3::log("dit", "non-finite video latents; re-encoding the conditioning and retrying once");
+      encode_and_pack(s, stream, out);
+    }
     engine::Decoded decoded;
     if (!in.request) decoded = decode_outputs(s, dit_result, stream, out);
 

@@ -66,9 +66,13 @@ if(_h3_120a_archs AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
 endif()
 
 # Turing (sm_75) builds inline the MMA emulation; ptxas can run out of memory at
-# -O3 on the heaviest translation units (int4_quant). -O1 keeps it bounded.
+# -O3 on the heaviest translation units (int4_quant). Keep -O1 there only and let
+# every other kernel use -O3, otherwise the whole DiT runs at O1 code quality.
 if("75" IN_LIST _h3_archs)
-  add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-O1>")
+  add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-O3>")
+  set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/linear/int4_quant.cu"
+    PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-O1>")
   # Seen by host .cpp too (mlp.cpp routes the w4a8 MLP through the 64 KB path).
   add_compile_definitions(H3_TURING_NAIVE)
 endif()
