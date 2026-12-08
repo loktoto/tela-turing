@@ -825,6 +825,36 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
     cp_async_l2(&sm.B_raw[1][tid], q_w + wide_off(br1, K >> 1, k_col), (vmask & 8u) != 0);
   };
   auto issue_scales = [&](int, int) {};
+  // sm_75 has no cp.async, so issue_a/issue_b would stall on the global load right where they
+  // are called. Split them into a load (into registers) and a store: the loads are issued at the
+  // top of the K-tile iteration and the stores stay where the issues were, so the LDG latency is
+  // covered by the MMA block in between.
+  auto load_a = [&](int kt, uint4& v0, uint4& v1) {
+    const int a_r0 = tid >> 2, a_c = tid & 3;
+    const int k_col = kt * kBK + a_c * 16;
+    const int ar0 = min(bm + a_r0, M - 1), ar1 = min(bm + a_r0 + 64, M - 1);
+    v0 = (vmask & 1u) ? *reinterpret_cast<const uint4*>(q_x + wide_off(ar0, K, k_col)) : make_uint4(0, 0, 0, 0);
+    v1 = (vmask & 2u) ? *reinterpret_cast<const uint4*>(q_x + wide_off(ar1, K, k_col)) : make_uint4(0, 0, 0, 0);
+  };
+  auto store_a = [&](int st, const uint4& v0, const uint4& v1) {
+    const int a_r0 = tid >> 2, a_c = tid & 3;
+    const int a_sm0 = swizzle64_offset(a_r0, a_c);
+    *reinterpret_cast<uint4*>(sm.A[st] + a_sm0) = v0;
+    *reinterpret_cast<uint4*>(sm.A[st] + a_sm0 + 4096) = v1;
+  };
+  auto load_b = [&](int kt, uint4& v0, uint4& v1) {
+    const int b_r0 = tid >> 1, b_h = tid & 1;
+    const int k_col = kt * 32 + b_h * 16;
+    const int nh = N >> 1;
+    const int br0 = min(map_n_row<IsDualSwiGLU>(bn, nh, b_r0), N - 1);
+    const int br1 = min(map_n_row<IsDualSwiGLU>(bn, nh, b_r0 + 128), N - 1);
+    v0 = (vmask & 4u) ? *reinterpret_cast<const uint4*>(q_w + wide_off(br0, K >> 1, k_col)) : make_uint4(0, 0, 0, 0);
+    v1 = (vmask & 8u) ? *reinterpret_cast<const uint4*>(q_w + wide_off(br1, K >> 1, k_col)) : make_uint4(0, 0, 0, 0);
+  };
+  auto store_b = [&](const uint4& v0, const uint4& v1) {
+    *reinterpret_cast<uint4*>(&sm.B_raw[0][tid]) = v0;
+    *reinterpret_cast<uint4*>(&sm.B_raw[1][tid]) = v1;
+  };
   auto unpack_b_half = [&](int half, std::int8_t* dstB) {
     const int bs8_0a = swizzle64_offset(tid >> 1, (tid & 1) * 2) + (half ? 8192 : 0);
     const uint4 u = sm.B_raw[half][tid];
@@ -903,6 +933,13 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       const int st_b = kt & 1;
       const int st_a_nxt = (st_a == 2) ? 0 : (st_a + 1);
       const int st_a_iss = (st_a_nxt == 2) ? 0 : (st_a_nxt + 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      uint4 pf_a0, pf_a1, pf_b0, pf_b1;
+      if (kt + 2 < (K >> 6)) {
+        load_a(kt + 2, pf_a0, pf_a1);
+        load_b(kt + 2, pf_b0, pf_b1);
+      }
+#endif
 
       // Invariant: issue_a(kt+2) after __syncthreads prevents SMEM race on sm.A[st_a]; fa[2][4] prevents register spill.
 #pragma unroll
@@ -941,12 +978,24 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
         }
       }
 
-      if (kt + 2 < (K >> 6)) issue_b(kt + 2);
+      if (kt + 2 < (K >> 6)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        store_b(pf_b0, pf_b1);
+#else
+        issue_b(kt + 2);
+#endif
+      }
       cp_async_commit();
       cp_async_wait<1>();
       __syncthreads();
       if (sub == 0 && g + 1 < (K / GroupSize)) issue_scales(g + 1, sst_nxt);
-      if (kt + 2 < (K >> 6)) issue_a(kt + 2, st_a_iss);
+      if (kt + 2 < (K >> 6)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        store_a(st_a_iss, pf_a0, pf_a1);
+#else
+        issue_a(kt + 2, st_a_iss);
+#endif
+      }
       cp_async_commit();
 
 #pragma unroll
