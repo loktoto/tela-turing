@@ -13,7 +13,7 @@
 #include <type_traits>
 
 namespace h3::attn {
-#ifdef H3_TURING_NAIVE
+#ifdef H3_TURING_NAIVE_LEGACY_ATTN
 // ---------------------------------------------------------------------------
 // Turing (sm_75) scalar attention fallback.
 // No tensor cores / bf16 mma / cp.async. Reads bf16 Q/K/V directly.
