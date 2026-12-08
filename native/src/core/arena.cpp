@@ -85,6 +85,10 @@ bool Arena::try_resize(std::size_t bytes) {
     }
     CUDA_CHECK(err);
   }
+  // A fresh cudaMalloc block can hold stale data from a previously freed allocation.
+  // Any slot that is read before it is written would then pick up garbage (on sm_75 this
+  // surfaced as all-inf DiT latents on long clips), so start from a known state.
+  CUDA_CHECK(cudaMemset(memory, 0, bytes));
   base_ = static_cast<std::byte*>(memory);
   capacity_ = bytes;
   return true;
