@@ -1298,6 +1298,11 @@ class H3Pipeline final : public engine::Pipeline {
       active_gazes_ = nullptr;
       active_keyframes_ = nullptr;
       active_prompt_frames_ = 0;
+      // sm_75: the text encoder's weights/scratch live in pinned host memory that the
+      // uploader may still be DMA-ing from. Drain the stream before the encoder (and its
+      // pinned scratch ring) is released, otherwise a long clip's larger DiT arena can
+      // reuse that memory mid-copy and poison the conditioning with non-finite values.
+      if (stream) gpu::sync_setup(stream);
       codecs.finish_encode();
     }};
     const bool text_is_w4 = options_.text_precision == text_encoder::WeightPrecision::int4 ||
