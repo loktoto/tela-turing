@@ -12,7 +12,7 @@ sm_75 lacks: `cp.async`, `mma.m16n8k16/32/64`, bf16 MMA and FP8.
 
 | File | Change |
 |---|---|
-| `native/src/kernels/common/mma_emul.cuh` | new: MMA emulation |
+| `native/src/kernels/common/mma_emul.cuh` | native INT8/FP16 MMA decomposition with compatibility fallbacks |
 | `native/src/kernels/attn/common/ptx.cuh` | cp.async + MMA fallback |
 | `native/src/kernels/attn/spark/layout.cuh` | cp.async fallback |
 | `native/src/kernels/linear/int4_common.cuh` | cp.async + MMA fallback |
@@ -38,11 +38,9 @@ s4  m16n8k64 : PASS (0/128 mismatches)
 bf16 m16n8k16: PASS (0/128 mismatches)
 ```
 
-## Caveats
+## Current native paths and caveats
 
-- Correctness-first: each MMA becomes hundreds of warp shuffles (slow).
-- Assumes warp-uniform (all 32 lanes active) MMA calls.
-- A native `m8n8k16.s8` / `m8n8k32.s4` path is the intended speed-up.
+The [native Tensor Core change](https://github.com/loktoto/tela-turing/commit/840977fa32655e284048b0165907b3845c00e370) added `m8n8k16.s8` and `m16n8k8.f16` instructions. Other forms retain compatibility paths; do not assume every operation is native. The earlier warp-shuffle design is retained above for historical context. Warp-uniform MMA calls remain required.
 
 ## Earlier shared-memory blocker (sm_75)
 
@@ -53,7 +51,7 @@ Turing caps `cudaDevAttrMaxSharedMemoryPerBlockOptin` at **65536** bytes
 `cudaFuncSetAttribute(..., MaxDynamicSharedMemorySize, 67840)` with
 `invalid argument`, after models load and the prompt is encoded.
 
-The fork subsequently added an [alternative W4A8 MLP route](https://github.com/loktoto/tela-turing/commit/417b6b1050685c320d386a5ec6f5f225703b3222) using a 64 KiB DualSwiGLU GEMM and separate quantization. The code change is present; successful end-to-end model output on the current revision has not been verified here.
+The fork subsequently added an [alternative W4A8 MLP route](https://github.com/loktoto/tela-turing/commit/417b6b1050685c320d386a5ec6f5f225703b3222) using a 64 KiB DualSwiGLU GEMM and separate quantization. The code change is present; a separate [render record](RENDER-SM75.md) documents one successful output, without an exact built revision. Current-revision GPU validation remains outstanding.
 
 ### Why the original fused `w4a8_swiglu` path exceeded the limit
 
