@@ -41,11 +41,13 @@ Review the [native MMA commit](https://github.com/loktoto/tela-turing/commit/840
 | VAE decode | 356.3 s |
 | Total elapsed | 469.1 s |
 
+![Reported stage durations: prompt 24.4 s, DiT 88.2 s, VAE 356.3 s](docs/assets/turing-measurements.svg)
+
 VAE decode accounts for approximately **76%** of the reported total; this is a useful profiling target, not a projected speedup. Requested frames (17) differ from the output (22). The executable and weight hashes, peak VRAM and matched comparator runs are not available for this record. See [render command and evidence](docs/RENDER-SM75.md) and [measurement protocol](docs/TURING-VALIDATION.md).
 
 ## Quick start
 
-### 1. Build for Turing
+### Build for Turing
 
 Install Git, CMake 3.28+, Ninja, a compatible C++20 compiler, NVIDIA driver and a CUDA toolkit supporting sm_75. On Windows use the x64 Native Tools environment for Visual Studio 2022.
 
@@ -58,7 +60,7 @@ cmake --build build-sm75 --parallel 2
 
 Optional wrappers: [Windows PowerShell](scripts/build-sm75.ps1) and [Linux shell](scripts/build-sm75.sh). Specify your actual CUDA root when necessary. A historical Windows build linked successfully; Linux runtime and the current revision have not been independently verified here.
 
-### 2. Diagnose, then render
+### Diagnose, then render
 
 Run the executable you just built (Windows: build-sm75/tela.exe), check its version and run doctor --json. Obtain the model checkpoint from its authorized provider under its own license. The following example uses the locally available checkpoint and a pre-created outputs directory; substitute your actual paths.
 
