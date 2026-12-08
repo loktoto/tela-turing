@@ -133,3 +133,35 @@ scales are re-read from global memory because the shared-memory scale buffers ha
 **Conclusion:** a 10 s 864x480 clip at 4 steps in 60 s is below the hardware floor of this GPU.
 Reaching it needs ~2.6x more INT8 tensor throughput (RTX 3090 class) or fewer steps / tokens /
 parameters, which would change the model or the quality.
+
+## BF16 fast path on sm_75 (the biggest single win so far)
+
+`mma.m16n8k16.bf16` does not exist on Turing, and the first port fell back to a warp-shuffle
+scalar emulation (320 shuffles + 64 FMAs per instruction). Every rank-32 LoRA epilogue in the DiT
+uses that instruction, so the LoRA correction cost more than the whole GEMM.
+
+A BF16 value (8 significant bits) is exactly an FP16 value when it is zero or its exponent is in
+[-17, 15], and the `m16n8k8.f16` fragments are exactly the halves of the `m16n8k16` ones, so the
+native FP16 instructions form the same products whenever every operand qualifies. The fast path
+takes that route and keeps the scalar route for anything else, so the result never depends on the
+data range.
+
+Standalone microbenchmark at the real DiT shapes (M = 29,160 tokens, 50 blocks, 4 steps):
+
+```
+w4a8 GEMM + rank-32 LoRA, scalar bf16 route : 132.0 s
+w4a8 GEMM + rank-32 LoRA, fp16 fast route   :  74.6 s
+w4a8 GEMM, no LoRA                          :  66.2 s
+```
+
+End to end:
+
+| clip | DiT before | DiT after | total before | total after |
+|---|---|---|---|---|
+| 17 frames (0.71 s) | 19.59 s | **10.77 s** | 28.64 s | 20.5 s |
+| 241 frames (10 s) | 239.07 s | **155.53 s** | 261.8 s | **178.19 s** |
+
+Remaining cost in the 10 s DiT (155.5 s): ~74.6 s of GEMM + LoRA and ~81 s of everything else,
+which is dominated by the dense attention kernel. Attention re-reads all of K and V for every
+192-row query block (8,512 CTAs x 7.47 MB = 63.6 GB per call, 12.7 TB over the render), so it is
+bandwidth bound at ~20.6 s even at peak DRAM throughput; the kernel currently runs ~4x above that.
