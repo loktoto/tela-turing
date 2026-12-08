@@ -35,3 +35,10 @@ All notable changes to this fork. Upstream history lives in the original repo.
   (the one TU where ptxas runs out of memory). 17-frame DiT: 20.47 s -> 19.59 s.
 - A poisoned conditioning (all latents non-finite) is now retried once: the pipeline re-encodes
   the prompt and re-runs the DiT instead of emitting a black clip.
+
+### Fixed (root cause of the intermittent all-inf latents)
+- `Arena::try_resize` releases and re-allocates whenever the requested size differs, so a slot that
+  was placed before the resize dangles and the DiT read a freed block. On sm_75 this showed up as
+  every latent being non-finite on long clips (>= 4 s), i.e. an all-black MP4, while short clips were
+  fine because their arena never had to grow. A freshly allocated arena is now zeroed, and the render
+  path additionally retries once when the video latents are non-finite.
