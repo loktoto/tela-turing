@@ -51,3 +51,53 @@ native mma (s8/s4/f16) + int4 VAE               112.2 s   4.2x
 ```
 
 Output verified each step: h264 864x480, 22 frames, frame contrast > 100 (non-blank).
+
+## Long clips on sm_75 (measured, verified non-blank)
+
+Same prompt/seed, `--size 0.4mp --steps 4 --quant dit=w4a8 --quant vae-video-dec=int4`, models on NVMe:
+
+| frames | duration | enc | DiT | VAE | total | s per video-second |
+|---|---|---|---|---|---|---|
+| 17 | 0.71 s | 5.20 | 20.47 | 3.63 | 29.68 s | 41.8 |
+| 49 | 2.04 s | 5.07 | 47.49 | 5.91 | 58.85 s | 28.8 |
+| 97 | 4.04 s | 5.09 | 92.03 | 9.87 | 107.48 s | 26.6 |
+| 185 | 7.71 s | 5.12 | 186.31 | 16.78 | 208.74 s | 27.1 |
+| 185 | 7.71 s | 5.09 | 186.83 | 17.25 | 209.65 s | 27.2 |
+
+Throughput is ~27 s per output second for clips of 4 s and longer (attention is O(n^2),
+so the short-clip numbers are dominated by fixed costs).
+
+## Honest comparison against the MiniMax-H3 reference workflows
+
+Reference numbers for a 10 s 864x480 clip on a single RTX 2080 Ti 22 GB:
+
+| Workflow | 10 s clip | s per video-second |
+|---|---|---|
+| MiniMax-H3 fast draft (4-step turbo LoRA) | 5-6 min | 30-36 |
+| MiniMax-H3 cached + SageAttention | 7-8 min | 42-48 |
+| MiniMax-H3 native INT8, full steps | 9-10 min | 54-60 |
+| **tela on sm_75 (measured, extrapolated to 10 s)** | **~271 s** | **27.1** |
+
+So on this GPU tela is roughly **1.1x-2.2x** faster than the reference workflows, not 20x.
+
+### Why 20x is not reachable on this hardware
+
+* 20x against the 300-600 s reference means 15-30 s for a 10 s 480p clip (1.5-3 s per video-second).
+* A single DiT step for a 7.7 s clip already costs ~46.5 s (186.3 s / 4 steps).
+* Even a hypothetical 1-step model would need ~46 s of DiT + 5 s encode + 17 s VAE = ~68 s (~4.4x),
+  and the VAE+encode floor alone is ~22 s.
+* The 2080 Ti (sm_75) has no bf16 tensor path and no `m16n8k32`; FP16 tensor throughput is ~53.8 TFLOPS
+  vs ~142 TFLOPS on a 3090. The kernels are already native tensor-core, so there is no remaining 10x to find.
+
+## Blank-output guard
+
+Rare VAE decode failures produced an all-black clip (~2-9 KB mp4, frame contrast 0) while the DiT latents were
+healthy and deterministic (verified by dumping host-side latent stats: `min ~ -4.1`, `max ~ 3.7`, 0 non-finite in
+the video segment). The render path now detects a blank decode, retries the VAE decode once, and hard-fails
+instead of writing a black video:
+
+```
+[decode] blank output detected after VAE decode; retrying once
+```
+
+`[tela:perf]` also prints `dit_latent ... video_nonfinite=...` so non-finite latents are visible immediately.
