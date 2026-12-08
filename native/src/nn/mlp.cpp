@@ -110,7 +110,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     const bool chunk_post_fc2 =
         hooks.post_fc2 != nullptr && chunk_r0 < hooks.post_end && (chunk_r0 + n) > hooks.post_begin;
     const bool use_fused_sq =
+#ifdef H3_TURING_NAIVE
+        false;  // sm_75: fused w4a8 swiglu-quant needs ~96KB > 64KB; use DualSwiGLU + 0-smem quantize
+#else
         sq_capable && !chunk_post_fc1 && !chunk_post_fc2 && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
+#endif
     const bool use_fused_swiglu =
         use_fused_sq || (swiglu_shape_ok && (!fc1.has_branch() || nvfp4_br_swiglu) && !chunk_post_fc1);
     const bool sq_emit_act = use_fused_sq && fc2.has_branch();

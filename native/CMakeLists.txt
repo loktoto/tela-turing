@@ -69,6 +69,8 @@ endif()
 # -O3 on the heaviest translation units (int4_quant). -O1 keeps it bounded.
 if("75" IN_LIST _h3_archs)
   add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-O1>")
+  # Seen by host .cpp too (mlp.cpp routes the w4a8 MLP through the 64 KB path).
+  add_compile_definitions(H3_TURING_NAIVE)
 endif()
 
 function(h3_apply_warnings target)
