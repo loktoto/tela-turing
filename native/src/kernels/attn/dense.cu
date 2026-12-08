@@ -749,6 +749,9 @@ Shape pick_shape(Path path, const Device& device) {
     case Path::mma_fp8:
       return device.smem_per_sm >= 2 * (Smem<PvFp8, 2>::bytes + 1024) ? Shape{8, 2} : Shape{8, 3};
     case Path::mma_int8:
+      // 12 warps = 192 query rows per CTA. 16 warps (256 rows, a third less K/V traffic per query
+      // row) measured slightly slower end to end (158.0 s vs 155.5 s on a 241-frame render), so the
+      // attention kernel is not K/V-traffic bound on sm_75 the way the byte counts suggest.
       return device.smem_per_sm >= Smem<PvInt8, 3>::bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
       return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
@@ -767,6 +770,8 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
     case 83: return launch<Pv, 8, 3>(p, stream);
     case 122: return launch<Pv, 12, 2>(p, stream);
     case 123: return launch<Pv, 12, 3>(p, stream);
+    case 162: return launch<Pv, 16, 2>(p, stream);
+    case 163: return launch<Pv, 16, 3>(p, stream);
   }
   throw std::runtime_error("dense attention: no kernel for " + std::to_string(shape.warps) + " warps x " +
                            std::to_string(shape.stages) + " stages");
