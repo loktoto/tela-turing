@@ -151,6 +151,20 @@ __device__ __forceinline__ void mma_s4_m16n8k64(std::int32_t (&d)[4], const std:
 }
 
 // ---- m16n8k16 : A f16/bf16, B f16/bf16, D f32 ----------------------------
+// Both halves of a BF16 pair are zero or have a biased exponent in [110, 142].
+__device__ __forceinline__ bool bf16x2_exact_in_fp16(std::uint32_t x) {
+  const std::uint32_t lo = x & 0xffffu, hi = x >> 16;
+  const bool lo_ok = (lo & 0x7fffu) == 0u || ((lo >> 7) & 0xffu) - 110u <= 32u;
+  const bool hi_ok = (hi & 0x7fffu) == 0u || ((hi >> 7) & 0xffu) - 110u <= 32u;
+  return lo_ok && hi_ok;
+}
+__device__ __forceinline__ std::uint32_t bf16x2_to_half2(std::uint32_t x) {
+  const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&x);
+  const float2 f = __bfloat1622float2(b);
+  const __half2 h = __floats2half2_rn(f.x, f.y);
+  return *reinterpret_cast<const std::uint32_t*>(&h);
+}
+
 template <bool Bf16>
 __device__ __forceinline__ void mma_f16_m16n8k16(float (&d)[4], const std::uint32_t (&a)[4],
                                                  std::uint32_t b0, std::uint32_t b1) {
@@ -160,6 +174,21 @@ __device__ __forceinline__ void mma_f16_m16n8k16(float (&d)[4], const std::uint3
     mma_f16_k8(d[0], d[1], d[2], d[3], a[0], a[1], b0);
     mma_f16_k8(d[0], d[1], d[2], d[3], a[2], a[3], b1);
     return;
+  } else {
+    // sm_75 has no BF16 tensor core. A BF16 value (8 significant bits) is exactly an FP16 value
+    // when it is zero or its exponent is in [-17, 15], and the k8 fragments of m16n8k8.f16 are
+    // exactly the halves of the k16 ones, so the FP16 instructions form the same products the
+    // BF16 instruction would whenever every operand qualifies. Anything else keeps the scalar
+    // route below, so the result never depends on the data range, only the speed does.
+    if (__all_sync(0xffffffffu, bf16x2_exact_in_fp16(a[0]) && bf16x2_exact_in_fp16(a[1]) &&
+                                     bf16x2_exact_in_fp16(a[2]) && bf16x2_exact_in_fp16(a[3]) &&
+                                     bf16x2_exact_in_fp16(b0) && bf16x2_exact_in_fp16(b1))) {
+      mma_f16_k8(d[0], d[1], d[2], d[3], bf16x2_to_half2(a[0]), bf16x2_to_half2(a[1]),
+                 bf16x2_to_half2(b0));
+      mma_f16_k8(d[0], d[1], d[2], d[3], bf16x2_to_half2(a[2]), bf16x2_to_half2(a[3]),
+                 bf16x2_to_half2(b1));
+      return;
+    }
   }
 #endif
   const int lane = int(threadIdx.x) & 31, g = lane >> 2, t4 = lane & 3;
