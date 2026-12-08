@@ -11,6 +11,7 @@ All notable changes to this fork. Upstream history lives in the original repo.
 - `docs/TURING.md`, `ATTRIBUTION.md`, this changelog.
 
 ### Changed
+- On `sm_75`, route the W4A8 MLP through a 64 KiB DualSwiGLU GEMM and separate quantization instead of the larger fused path ([implementation](https://github.com/loktoto/tela-turing/commit/417b6b1050685c320d386a5ec6f5f225703b3222)). End-to-end output on the current revision remains unverified.
 - `native/src/kernels/attn/common/ptx.cuh`: cp.async fallback + MMA routing.
 - `native/src/kernels/attn/spark/layout.cuh`: cp.async fallback.
 - `native/src/kernels/linear/int4_common.cuh`: cp.async fallback + MMA routing.

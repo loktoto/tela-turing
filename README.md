@@ -1,74 +1,34 @@
-# tela-turing
+# Tela Turing
 
-> Unofficial **Turing (sm_75 / RTX 20xx)** port of **tela** — a bare-metal C++20/CUDA inference engine for MiniMax-H3.
->
-> Community fork. **Not affiliated with or endorsed by Sfumato AI.**
+> **Experimental community fork for NVIDIA Turing (`sm_75`).** Built on [Sfumato AI's Tela](https://github.com/sfumato-ai/tela), a native C++20/CUDA inference engine for MiniMax-H3. This fork is independently maintained and not affiliated with or endorsed by Sfumato AI.
 
-## Credits
+[Build from source](#build-for-turing) · [Port notes](docs/TURING.md) · [Validation record](docs/BUILD-VERIFICATION.md) · [Upstream manual](docs/UPSTREAM-README.md)
 
-| | |
-|---|---|
-| **Original project** | [sfumato-ai/tela](https://github.com/sfumato-ai/tela) |
-| **Author / Licensor** | ScrapeGraphAI Inc. (d/b/a **Sfumato AI**) |
-| **License** | Business Source License 1.1 — see [LICENSE](LICENSE) |
-| **Upstream docs** | [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) |
+## What this fork changes
 
-All original code, model weights and documentation are © ScrapeGraphAI Inc.
-This fork adds only an sm_75 compatibility layer; the changes are documented in
-[CHANGELOG.md](CHANGELOG.md) and [ATTRIBUTION.md](ATTRIBUTION.md) as the license requires.
+| Area | Turing path |
+| --- | --- |
+| Memory transfers | Synchronous copies for kernels that normally use `cp.async`. |
+| Matrix operations and attention | Warp-shuffle MMA compatibility code and scalar dense/flash attention fallbacks. |
+| Quantized MLP | An [alternative W4A8 SwiGLU path](https://github.com/loktoto/tela-turing/commit/417b6b1050685c320d386a5ec6f5f225703b3222) designed around a 64 KiB shared-memory budget. |
 
-## What this fork adds
+These are compatibility changes, not a speed or production-support claim. This is not an upstream release.
 
-Upstream `tela` ships `sm_86 / sm_89 / sm_120` CUDA kernels only and does not
-support Turing (RTX 20xx). This fork makes it **build and run on sm_75**:
+## Build for Turing
 
-- `cp.async` -> synchronous fallback on sm_75
-- `mma.m16n8k32.s8` / `mma.m16n8k64.s4` / `mma.m16n8k16.f16|bf16` -> warp-shuffle
-  emulation matching the PTX fragment layout (`native/src/kernels/common/mma_emul.cuh`)
-- dense + flash attention -> scalar Turing path (`H3_TURING_NAIVE`)
-- CMake auto-defines `H3_TURING_NAIVE` and caps ptxas at `-O1` for sm_75
+Use CMake 3.28 or newer, Ninja, a C++20 compiler and a CUDA toolkit whose compiler supports `sm_75`. On Windows, run from an **x64 Native Tools Command Prompt for Visual Studio 2022**. Make sure CUDA is discoverable before configuring.
 
-See [docs/TURING.md](docs/TURING.md) for details.
-
-## Build
-
-```bash
-cmake -S native -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=75 \
-  -DCUDAToolkit_ROOT=<cuda> \
-  -DCMAKE_CUDA_COMPILER=<cuda>/bin/nvcc \
-  -DH3_TESTS=OFF
-cmake --build build --parallel
+```console
+cmake -S native -B build-sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 -DH3_TESTS=OFF
+cmake --build build-sm75 --parallel
 ```
 
-## Validation
+To validate the low-level matrix compatibility code separately, use the [checked-in MMA reference test](native/tools/mma_emul_test.cu) and the procedure in the [port notes](docs/TURING.md). A passing reference test is not an end-to-end inference test.
 
-`native/tools/mma_emul_test.cu` checks each emulated MMA against a CPU matmul:
+## Verification status
 
-```bash
-nvcc -arch=sm_75 -I native/src native/tools/mma_emul_test.cu -o mma_emul_test
-./mma_emul_test
-```
+The [historical RTX 2080 Ti record](docs/BUILD-VERIFICATION.md) reports one Windows build and a GPU diagnostic. End-to-end model output on the current revision and comparative performance have not been verified here. This README does not certify every `sm_75` GPU.
 
-Expected: `ALL PASS`.
+## Credit and license
 
-## Status
-
-- [x] sm_75 build (all CUDA translation units compile)
-- [x] MMA emulation numerically validated
-- [x] `tela.exe` runs on RTX 2080 Ti (`tela doctor` exit 0, cc 75)
-- [ ] end-to-end render verified on RTX 20xx
-- [ ] native Turing tensor-core path (`m8n8k16.s8` / `m8n8k32.s4`) for speed
-
-## Performance
-
-The emulation is a **compatibility** path, not a speed path. Turing lacks bf16
-MMA, FP8 and the m16n8k16/32/64 shapes, so sm_75 cannot match Ampere/Ada
-throughput; a native Turing tensor-core path is the realistic ceiling.
-
-## License
-
-Business Source License 1.1. See [LICENSE](LICENSE). The license must be retained
-and modifications documented (this repo does both). Production use is governed by
-the upstream Additional Use Grant.
+Tela is © ScrapeGraphAI Inc. (d/b/a Sfumato AI). This project remains a fork under the [Business Source License 1.1](LICENSE), including the upstream Additional Use Grant. Read the [attribution](ATTRIBUTION.md), [third-party notices](THIRD_PARTY_NOTICES.txt) and [fork changelog](CHANGELOG.md). Model weights and other third-party components retain their own terms; this repository grants no rights to them.

@@ -30,8 +30,7 @@ sm_75 lacks: `cp.async`, `mma.m16n8k16/32/64`, bf16 MMA and FP8.
 
 ## Validation
 
-`native/tools/mma_emul_test.cu` packs A/B per the layout, runs the emulation,
-unpacks D and compares against a CPU matmul. Current result on RTX 2080 Ti:
+[`native/tools/mma_emul_test.cu`](../native/tools/mma_emul_test.cu) packs A/B per the layout, runs the emulation, unpacks D and compares against a CPU matmul. From the repository root, compile it with `nvcc -arch=sm_75 -I native/src native/tools/mma_emul_test.cu -o mma_emul_test`, then run the generated executable. The following result is from an earlier RTX 2080 Ti run, not verification of the current revision:
 
 ```
 s8  m16n8k32 : PASS (0/128 mismatches)
@@ -45,20 +44,18 @@ bf16 m16n8k16: PASS (0/128 mismatches)
 - Assumes warp-uniform (all 32 lanes active) MMA calls.
 - A native `m8n8k16.s8` / `m8n8k32.s4` path is the intended speed-up.
 
-## Known blocker (sm_75)
+## Earlier shared-memory blocker (sm_75)
 
-The `w4a8` GEMM kernel (`native/src/kernels/linear/w4a8_gemm.cu`) needs
+In the initial port, the `w4a8` GEMM kernel (`native/src/kernels/linear/w4a8_gemm.cu`) needs
 `static_assert(kSmemBytes == 67840)` bytes of dynamic shared memory, but
 Turing caps `cudaDevAttrMaxSharedMemoryPerBlockOptin` at **65536** bytes
 (measured on RTX 2080 Ti). The kernel therefore fails at
 `cudaFuncSetAttribute(..., MaxDynamicSharedMemorySize, 67840)` with
 `invalid argument`, after models load and the prompt is encoded.
 
-A render needs one of:
-- reduce the GEMM tile / pipeline stages so smem <= 65536 (correctness risk), or
-- a dedicated low-smem sm_75 GEMM fallback.
+The fork subsequently added an [alternative W4A8 MLP route](https://github.com/loktoto/tela-turing/commit/417b6b1050685c320d386a5ec6f5f225703b3222) using a 64 KiB DualSwiGLU GEMM and separate quantization. The code change is present; successful end-to-end model output on the current revision has not been verified here.
 
-### Why `w4a8_swiglu` cannot be shrunk by padding tweaks
+### Why the original fused `w4a8_swiglu` path exceeded the limit
 
 `quantize_and_lora_down_256` holds, simultaneously:
 - `sX0` = 128x128 bf16 SwiGLU half 0 = 32768 B (at offset sizeof(SmemMain))
