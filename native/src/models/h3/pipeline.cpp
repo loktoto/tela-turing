@@ -1397,6 +1397,39 @@ class H3Pipeline final : public engine::Pipeline {
 
   engine::Decoded decode_outputs(RenderState& s, const model::Result& dit_res, cudaStream_t stream,
                                  engine::RenderResult& out) {
+    {
+      // SM75 debug: inspect host-side DiT latents before the VAE sees them.
+      const auto& v = dit_res.video;
+      std::size_t bad = 0, zero = 0;
+      double mn = std::numeric_limits<double>::max(), mx = -std::numeric_limits<double>::max(), sum = 0.0;
+      for (float x : v) {
+        if (!std::isfinite(x)) {
+          ++bad;
+          continue;
+        }
+        if (x == 0.f) ++zero;
+        mn = std::min<double>(mn, x);
+        mx = std::max<double>(mx, x);
+        sum += x;
+      }
+      const double n = static_cast<double>(v.size());
+      const std::size_t vf = std::min<std::size_t>(s.request.video.size(), v.size());
+      std::size_t vbad = 0;
+      double vmn = std::numeric_limits<double>::max(), vmx = -std::numeric_limits<double>::max();
+      for (std::size_t i = 0; i < vf; ++i) {
+        const float x = v[i];
+        if (!std::isfinite(x)) {
+          ++vbad;
+          continue;
+        }
+        vmn = std::min<double>(vmn, x);
+        vmx = std::max<double>(vmx, x);
+      }
+      h3::log("dit_latent", std::format("n={} nonfinite={} zero={} min={:.4g} max={:.4g} mean={:.4g} | video_n={} "
+                                        "video_nonfinite={} video_min={:.4g} video_max={:.4g}",
+                                        v.size(), bad, zero, v.empty() ? 0.0 : mn, v.empty() ? 0.0 : mx,
+                                        n > 0 ? sum / n : 0.0, vf, vbad, vf ? vmn : 0.0, vf ? vmx : 0.0));
+    }
     engine::Codecs& codecs = ensure_codecs();
     ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
     const std::size_t decode_scratch =
@@ -1431,6 +1464,29 @@ class H3Pipeline final : public engine::Pipeline {
     {
       perf::Range nvtx_vae("vae_decode");
       decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode);
+    }
+    if (s.request.video_t > 1 && decoded.frame_count > 0 && !decoded.frames.empty() && decoded.width > 0 &&
+        decoded.height > 0) {
+      auto blank = [](const engine::Decoded& d) {
+        const std::size_t fb = std::size_t(d.width) * std::size_t(d.height) * 3;
+        unsigned char mn = 255, mx = 0;
+        const int stride = std::max(1, d.frame_count / 4);
+        for (int i = 0; i < d.frame_count; i += stride) {
+          const unsigned char* p = d.frames.data() + std::size_t(i) * fb;
+          for (std::size_t k = 0; k < fb; k += 97) {
+            mn = std::min(mn, p[k]);
+            mx = std::max(mx, p[k]);
+          }
+        }
+        return static_cast<int>(mx) - static_cast<int>(mn) <= 1;
+      };
+      if (blank(decoded)) {
+        h3::log("decode", "blank output detected after VAE decode; retrying once");
+        decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode);
+        if (blank(decoded)) {
+          throw std::runtime_error("video VAE decode produced a blank clip twice (non-finite latents or decoder failure)");
+        }
+      }
     }
     if (s.has_canvas && !s.canvas_orig_mask.empty() && !decoded.frames.empty()) {
       if (s.crop_plan.active) {
