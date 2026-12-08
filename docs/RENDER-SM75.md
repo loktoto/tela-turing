@@ -165,3 +165,34 @@ Remaining cost in the 10 s DiT (155.5 s): ~74.6 s of GEMM + LoRA and ~81 s of ev
 which is dominated by the dense attention kernel. Attention re-reads all of K and V for every
 192-row query block (8,512 CTAs x 7.47 MB = 63.6 GB per call, 12.7 TB over the render), so it is
 bandwidth bound at ~20.6 s even at peak DRAM throughput; the kernel currently runs ~4x above that.
+
+## Corrected cost model for a 10 s 480p clip (measured, not estimated)
+
+Standalone microbenchmarks at the real shapes (M = 29,160 tokens, 56 heads, 50 blocks, 4 steps):
+
+| stage | measured | achieved | INT8 peak 107.6 TOPS |
+|---|---|---|---|
+| w4a8 GEMM + rank-32 LoRA | 74.6 s | 60.3 TOPS | 56% |
+| dense attention (int8) | 62.0 s | 78.7 TOPS | 73% |
+| quantize / norm / gate / residual | ~19 s | bandwidth bound | - |
+| video VAE | 16.9 s | - | - |
+| text encoder | 5.0 s | - | - |
+| **total** | **178.2 s** | | |
+
+Work split (ops): GEMM 4.50 PFLOP, attention **4.88 PFLOP** - full dense attention over 29,160
+tokens x 56 heads costs more than every projection in the 50 blocks combined. Temporal windowing
+does not reduce it: three 17,085-token windows cost 3 x 17,085^2 > 29,160^2.
+
+### Absolute floor on an RTX 2080 Ti
+
+```
+DiT   (9.38 PFLOP) / 107.6 TOPS = 87.2 s   at 100% tensor utilisation
+VAE                            = 16.9 s
+text encoder                   =  5.0 s
+                                  ------
+                                  109.1 s
+```
+
+**65 s is below that floor**, so it is unreachable on this GPU regardless of kernel quality.
+The current 178.2 s is already 61% of the floor. An RTX 3090 (285 TOPS) puts the same work at
+~55 s, which is where the 65 s target becomes reachable.
