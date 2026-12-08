@@ -28,6 +28,28 @@ __device__ __forceinline__ int s4_at(std::uint32_t w, int i) {
   return n >= 8 ? n - 16 : n;
 }
 
+// ---------------------------------------------------------------------------
+// Native Turing (sm_75) tensor-core forms, lifted from the verified
+// ninfer sm75_mma.cuh (m16n8k32.s8 -> 4x m8n8k16.s8, m16n8k16.f16 -> 2x
+// m16n8k8.f16). Integer accumulation is exact, so results are identical.
+// ---------------------------------------------------------------------------
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ void mma_s8_k16(int& c0, int& c1, unsigned a, unsigned b, bool sat) {
+  if (sat) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+  } else {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+  }
+}
+__device__ __forceinline__ void mma_f16_k8(float& c0, float& c1, float& c2, float& c3, unsigned a0,
+                                           unsigned a1, unsigned b0) {
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+               : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3) : "r"(a0), "r"(a1), "r"(b0));
+}
+#endif
+
 __device__ __forceinline__ std::int32_t sat_i32(std::int64_t v) {
   if (v > 2147483647LL) return 2147483647;
   if (v < -2147483648LL) return -2147483648;
@@ -38,6 +60,16 @@ __device__ __forceinline__ std::int32_t sat_i32(std::int64_t v) {
 template <bool UnsignedA, bool Sat>
 __device__ __forceinline__ void mma_s8_m16n8k32(std::int32_t (&d)[4], const std::uint32_t (&a)[4],
                                                 std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  if constexpr (!UnsignedA) {
+    // 4x native m8n8k16.s8 == m16n8k32.s8 (exact integer accumulation).
+    mma_s8_k16(d[0], d[1], a[0], b0, Sat);
+    mma_s8_k16(d[0], d[1], a[2], b1, Sat);
+    mma_s8_k16(d[2], d[3], a[1], b0, Sat);
+    mma_s8_k16(d[2], d[3], a[3], b1, Sat);
+    return;
+  }
+#endif
   const int lane = int(threadIdx.x) & 31, g = lane >> 2, t4 = lane & 3;
   const int rows[4] = {g, g, g + 8, g + 8};
   const int cols[4] = {2 * t4, 2 * t4 + 1, 2 * t4, 2 * t4 + 1};
@@ -94,6 +126,14 @@ __device__ __forceinline__ void mma_s4_m16n8k64(std::int32_t (&d)[4], const std:
 template <bool Bf16>
 __device__ __forceinline__ void mma_f16_m16n8k16(float (&d)[4], const std::uint32_t (&a)[4],
                                                  std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  if constexpr (!Bf16) {
+    // 2x native m16n8k8.f16 == m16n8k16.f16.
+    mma_f16_k8(d[0], d[1], d[2], d[3], a[0], a[1], b0);
+    mma_f16_k8(d[0], d[1], d[2], d[3], a[2], a[3], b1);
+    return;
+  }
+#endif
   const int lane = int(threadIdx.x) & 31, g = lane >> 2, t4 = lane & 3;
   const int rows[4] = {g, g, g + 8, g + 8};
   const int cols[4] = {2 * t4, 2 * t4 + 1, 2 * t4, 2 * t4 + 1};
