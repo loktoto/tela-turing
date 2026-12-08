@@ -101,3 +101,35 @@ instead of writing a black video:
 ```
 
 `[tela:perf]` also prints `dit_latent ... video_nonfinite=...` so non-finite latents are visible immediately.
+
+## Hardware floor for a 10 s 480p clip (why 60 s is out of reach on a 2080 Ti)
+
+Numbers come from the real weight shapes in `minimax-h3-ref2va-int4.safetensors`
+(`blocks.N.attn.qkv_proj` 21504x5376, `attn.out_proj` 5376x7168, `mlp.fc1` 28672x5376,
+`mlp.fc2` 5376x14336, 50 blocks) and the measured latent size of a 241-frame render.
+
+```
+tokens            = 2,799,360 latent floats / 96 (video_patch_proj in-dim) = 29,160
+MACs / token / step = 50 blocks x 385.4 M                                   = 19.27 G
+FLOPs / step        = 29,160 x 38.54 GFLOP                                 = 1.12 PFLOP
+4 steps             =                                                     4.50 PFLOP
+```
+
+| | RTX 2080 Ti (sm_75) |
+|---|---|
+| INT8 tensor peak | 107.6 TOPS |
+| INT4 tensor peak | 215 TOPS (unusable: activations are int8, no s8xs4 mma on Turing) |
+| DiT at 100% of INT8 peak | **41.8 s** |
+| text encoder (measured) | 5.1 s |
+| video VAE (measured) | ~22 s |
+| **absolute floor** | **~68.9 s** |
+
+Measured today: 19-22 TFLOPS on the DiT, i.e. **18-20% of the INT8 peak**, which is what makes
+the real number ~235 s for the DiT. `ptxas -O3` (all kernels except `int4_quant`) only moved the
+17-frame DiT from 20.47 s to 19.59 s, so the remaining gap is structural: sm_75 has no `cp.async`,
+the 128x256 tile needs the full 64 KB of shared memory (1 CTA/SM, 8 warps), and the per-group
+scales are re-read from global memory because the shared-memory scale buffers had to be removed.
+
+**Conclusion:** a 10 s 864x480 clip at 4 steps in 60 s is below the hardware floor of this GPU.
+Reaching it needs ~2.6x more INT8 tensor throughput (RTX 3090 class) or fewer steps / tokens /
+parameters, which would change the model or the quality.
