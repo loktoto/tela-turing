@@ -48,6 +48,11 @@ __device__ __forceinline__ void mma_f16_k8(float& c0, float& c1, float& c2, floa
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3) : "r"(a0), "r"(a1), "r"(b0));
 }
+// INT4: m16n8k64.s4 == 4x native m8n8k32.s4 (exact integer accumulation).
+__device__ __forceinline__ void mma_s4_k32(int& c0, int& c1, unsigned a, unsigned b) {
+  asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+               : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+}
 #endif
 
 __device__ __forceinline__ std::int32_t sat_i32(std::int64_t v) {
@@ -98,6 +103,13 @@ __device__ __forceinline__ void mma_s8_m16n8k32(std::int32_t (&d)[4], const std:
 // ---- m16n8k64 : A s4, B s4 -----------------------------------------------
 __device__ __forceinline__ void mma_s4_m16n8k64(std::int32_t (&d)[4], const std::uint32_t (&a)[4],
                                                 std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  mma_s4_k32(d[0], d[1], a[0], b0);
+  mma_s4_k32(d[0], d[1], a[2], b1);
+  mma_s4_k32(d[2], d[3], a[1], b0);
+  mma_s4_k32(d[2], d[3], a[3], b1);
+  return;
+#endif
   const int lane = int(threadIdx.x) & 31, g = lane >> 2, t4 = lane & 3;
   const int rows[4] = {g, g, g + 8, g + 8};
   const int cols[4] = {2 * t4, 2 * t4 + 1, 2 * t4, 2 * t4 + 1};
