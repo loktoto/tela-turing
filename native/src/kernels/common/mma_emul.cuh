@@ -43,6 +43,15 @@ __device__ __forceinline__ void mma_s8_k16(int& c0, int& c1, unsigned a, unsigne
                  : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
   }
 }
+__device__ __forceinline__ void mma_u8_k16(int& c0, int& c1, unsigned a, unsigned b, bool sat) {
+  if (sat) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+  } else {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+  }
+}
 __device__ __forceinline__ void mma_f16_k8(float& c0, float& c1, float& c2, float& c3, unsigned a0,
                                            unsigned a1, unsigned b0) {
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
@@ -72,6 +81,13 @@ __device__ __forceinline__ void mma_s8_m16n8k32(std::int32_t (&d)[4], const std:
     mma_s8_k16(d[0], d[1], a[2], b1, Sat);
     mma_s8_k16(d[2], d[3], a[1], b0, Sat);
     mma_s8_k16(d[2], d[3], a[3], b1, Sat);
+    return;
+  } else {
+    // 4x native m8n8k16.u8 x s8 (P*V softmax path).
+    mma_u8_k16(d[0], d[1], a[0], b0, Sat);
+    mma_u8_k16(d[0], d[1], a[2], b1, Sat);
+    mma_u8_k16(d[2], d[3], a[1], b0, Sat);
+    mma_u8_k16(d[2], d[3], a[3], b1, Sat);
     return;
   }
 #endif
