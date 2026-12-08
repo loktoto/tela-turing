@@ -2,7 +2,7 @@
 
 > **Experimental community fork for NVIDIA Turing (`sm_75`).** Built on [Sfumato AI's Tela](https://github.com/sfumato-ai/tela), a native C++20/CUDA inference engine for MiniMax-H3. This fork is independently maintained and not affiliated with or endorsed by Sfumato AI.
 
-[Build from source](#build-for-turing) · [Port notes](docs/TURING.md) · [Validation record](docs/BUILD-VERIFICATION.md) · [Upstream manual](docs/UPSTREAM-README.md)
+[Build from source](#build-for-turing) · [Port notes](docs/TURING.md) · [First render](docs/RENDER-SM75.md) · [Fork and benchmark guide](docs/TURING-VALIDATION.md) · [Upstream manual](docs/UPSTREAM-README.md)
 
 ## What this fork changes
 
@@ -27,7 +27,7 @@ To validate the low-level matrix compatibility code separately, use the [checked
 
 ## Verification status
 
-The [historical RTX 2080 Ti record](docs/BUILD-VERIFICATION.md) reports one Windows build and a GPU diagnostic. End-to-end model output on the current revision and comparative performance have not been verified here. This README does not certify every `sm_75` GPU.
+One RTX 2080 Ti [render record](docs/RENDER-SM75.md) documents a completed synthetic H.264 clip: 864 × 480, 22 frames at 24 fps. Its file metadata was independently checked; the reported 469.1 s total is from that one run and was not independently rerun. See the [historical Windows build record](docs/BUILD-VERIFICATION.md) and the [validation and measurement guide](docs/TURING-VALIDATION.md) for the fixture, limitations, repeatable checks and fork setup. No comparative speed or VRAM claim is made.
 
 ## Credit and license
 
