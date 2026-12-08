@@ -29,3 +29,9 @@ All notable changes to this fork. Upstream history lives in the original repo.
   hard-fails with `video VAE decode produced a blank clip twice`.
 - `[tela:perf]` now logs `dit_latent ... video_nonfinite=... video_min=... video_max=...` so
   non-finite latents are visible in the first line of the log.
+
+### Changed (Turing / sm_75)
+- `ptxas -O3` for every CUDA translation unit except `src/kernels/linear/int4_quant.cu`
+  (the one TU where ptxas runs out of memory). 17-frame DiT: 20.47 s -> 19.59 s.
+- A poisoned conditioning (all latents non-finite) is now retried once: the pipeline re-encodes
+  the prompt and re-runs the DiT instead of emitting a black clip.
