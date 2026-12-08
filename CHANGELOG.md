@@ -18,3 +18,14 @@ All notable changes to this fork. Upstream history lives in the original repo.
 - `native/src/kernels/attn/dense.cu`: scalar attention fallback (`H3_TURING_NAIVE`).
 - `native/src/kernels/flash/flash.cu`: scalar flash-attention fallback.
 - `native/CMakeLists.txt`: define `H3_TURING_NAIVE` and `--ptxas-options=-O1` for sm_75.
+
+### Fixed (Turing / sm_75)
+- Long clips (>=4 s) intermittently produced an all-black MP4: the DiT emitted an all-inf
+  latent (`video_nonfinite` == every element) because the text encoder's pinned scratch could be
+  released while uploads were still in flight. The encode scope now drains the stream before
+  `codecs.finish_encode()` releases it. Verified 3/3 consecutive 185-frame (8 s, 864x480) renders
+  after the fix (201.8 s, 205.0 s, 202.9 s), vs 3/5 before.
+- The render path now refuses to write a black clip: it retries the VAE decode once and then
+  hard-fails with `video VAE decode produced a blank clip twice`.
+- `[tela:perf]` now logs `dit_latent ... video_nonfinite=... video_min=... video_max=...` so
+  non-finite latents are visible in the first line of the log.
