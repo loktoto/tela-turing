@@ -576,6 +576,46 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     if constexpr (Pv::has_tile_v) vpg += step_dir * head_dim;
   };
 
+  // sm_75 has no cp.async, so issue() would stall on the global load exactly where it is called.
+  // Split it into a load into registers (issued before the tile's compute) and a store into shared
+  // memory (issued after it), so the LDG latency is covered by the tile.
+  uint4 pf_k[2], pf_v[2], pf_s, pf_p;
+  auto st16 = [](std::uint32_t dst, const uint4& v) {
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+  };
+  auto load_next = [&]() {
+    constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+      pf_k[n] = (n * threads < kc && tid + n * threads < kc)
+                    ? *reinterpret_cast<const uint4*>(ksrc + 16 * threads * n)
+                    : make_uint4(0, 0, 0, 0);
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+      pf_v[n] = (n * threads < vc && tid + n * threads < vc)
+                    ? *reinterpret_cast<const uint4*>(vsrc + 16 * threads * n)
+                    : make_uint4(0, 0, 0, 0);
+    pf_s = (tid < tile * 8 / 16) ? *reinterpret_cast<const uint4*>(ksg + 2 * tid) : make_uint4(0, 0, 0, 0);
+    if constexpr (Pv::has_tile_v)
+      pf_p = (tid >= 32 && tid < 64) ? *reinterpret_cast<const uint4*>(vpg + 4 * (tid - 32)) : make_uint4(0, 0, 0, 0);
+    ksrc += step_dir * k_bytes, vsrc += step_dir * Pv::v_bytes, ksg += step_dir * tile;
+    if constexpr (Pv::has_tile_v) vpg += step_dir * head_dim;
+  };
+  auto store_next = [&](int slot) {
+    constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
+    const std::uint32_t st = base + slot * S::stage;
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+      if (n * threads < kc && tid + n * threads < kc) st16(st + kdst + 16 * threads * n, pf_k[n]);
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+      if (n * threads < vc && tid + n * threads < vc) st16(st + vdst + 16 * threads * n, pf_v[n]);
+    if (tid < tile * 8 / 16) st16(base + S::scales + slot * S::per_stage + 16 * tid, pf_s);
+    if constexpr (Pv::has_tile_v)
+      if (tid >= 32 && tid < 64) st16(base + S::scales + slot * S::per_stage + tile * 8 + 16 * (tid - 32), pf_p);
+  };
+
 #pragma unroll
   for (int j = 0; j < stages - 1; ++j) {
     if (j < p.tiles) issue(j);
@@ -662,12 +702,22 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     for (int j = 0; j < p.tiles; ++j) {
       cp_wait<stages - 2>();
       __syncthreads();
-      if (j + stages - 1 < p.tiles) issue(next);
+      const int nxt = next;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      const bool has_next = (j + stages - 1 < p.tiles);
+      if (has_next) load_next();
+#else
+      if (j + stages - 1 < p.tiles) issue(nxt);
+#endif
       cp_commit();
       next = next + 1 == stages ? 0 : next + 1;
       const uint32_t kt = base + slot * S::stage;
       const unsigned char* scales = smem + S::scales + slot * S::per_stage;
       slot = slot + 1 == stages ? 0 : slot + 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      // The tile's compute is done; the prefetched tile can go to shared memory now.
+      // The next iteration's __syncthreads() publishes it.
+#endif
       const float2* ks = reinterpret_cast<const float2*>(scales);
       const float* vp = reinterpret_cast<const float*>(scales + tile * 8);
       if constexpr (std::is_same_v<Pv, PvF16>) {
@@ -688,8 +738,14 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
         scores_and_scale<k_pair>(kt, ks, qa, lane, t, top);
         reduce_top(top, qs);
         if (!__any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + p.pv_tau) ||
-                                     ((live_q & 2u) && top[1] > m[1] + p.pv_tau)))
+                                     ((live_q & 2u) && top[1] > m[1] + p.pv_tau))) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+          // Nothing to compute on this tile, so there is no work to hide the prefetch behind;
+          // publish the next stage before leaving the iteration.
+          if (has_next) store_next(nxt);
+#endif
           continue;
+        }
         float ref[2], alpha[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -709,6 +765,11 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
           PvInt8::pv_accum_lean(t, qs, ref, kt + k_bytes, vp, lane, alpha, l, o);
         }
       }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      // The tile's compute is done, so the prefetched global loads have had the whole tile to
+      // land; publish them now. The next iteration's __syncthreads() makes them visible.
+      if (has_next) store_next(nxt);
+#endif
     }
     cp_wait<0>();
     h3::kernels::pdl_launch_dependents();
