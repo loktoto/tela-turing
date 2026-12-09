@@ -431,3 +431,13 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   run_mainloop and add_svd_r32 (no syncthreads between them in gemm_kernel; mainloop
   tail syncthreads covers only pre-rescale reads). Next: sync-vs-back-to-back control
   at 29160, lora_up=nullptr control, and inspect mainloop tail / smem union reuse.
+- Control experiments (test_hunt): sync-separated pairs still flake (C1 2/24), so it is
+  not launch-overlap timing. lora_up=nullptr control and multiply_swiglu rank32 were
+  clean this session; attention @29160 flaked this session (2 hashes/48) after being
+  clean in the previous session - both kernel families flake at session-varying rates.
+  Shared infrastructure between GEMM mainloop and dense attention points at the sm75
+  synchronous cp.async staging (h3_sync_copy16_pred / l2 cp_async16 fallback) plus
+  ldmatrix smem reads, or the register-prefetch store_a/store_b/store_next smem reuse
+  discipline (store_a got an extra barrier in the A2 fix; store_b asymmetries remain
+  to audit). Next: position+value capture for both GEMM and attention flakes at 29160
+  in sync-pair mode, then audit the implicated staging path.

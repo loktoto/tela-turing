@@ -105,6 +105,43 @@ int main() {
       enqueue_hash(dy1, size_t(M) * N * 2, g_dh + i, s);
     }
     failures += hash_distinct("M1 multiply rank32", LN, s);
+    {  // C2: lora_up=nullptr control (SVD stage skipped despite rank=32)
+      Weight w2 = w;
+      w2.lora_up = nullptr;
+      for (int i = 0; i < LN; ++i) {
+        w4a8::multiply(x, w2, static_cast<__nv_bfloat16*>(dy1), s);
+        enqueue_hash(dy1, size_t(M) * N * 2, g_dh + i, s);
+      }
+      failures += hash_distinct("C2 rank32 no-lora_up", LN, s);
+    }
+    {  // C3: multiply_swiglu rank32 back-to-back (kDual SVD epilogue)
+      for (int i = 0; i < LN; ++i) {
+        w4a8::multiply_swiglu(x, w, static_cast<__nv_bfloat16*>(dy1), s);
+        enqueue_hash(dy1, size_t(M) * (N / 2) * 2, g_dh + i, s);
+      }
+      failures += hash_distinct("C3 swiglu rank32", LN, s);
+    }
+    {  // C1: sync-separated pairs (test_det style)
+      void* dy2 = nullptr;
+      CK(cudaMalloc(&dy2, size_t(M) * N * 2));
+      int fl = 0;
+      for (int i = 0; i < 24; ++i) {
+        w4a8::multiply(x, w, static_cast<__nv_bfloat16*>(dy1), s);
+        CK(cudaStreamSynchronize(s));
+        w4a8::multiply(x, w, static_cast<__nv_bfloat16*>(dy2), s);
+        CK(cudaStreamSynchronize(s));
+        enqueue_hash(dy1, size_t(M) * N * 2, g_dh + 0, s);
+        enqueue_hash(dy2, size_t(M) * N * 2, g_dh + 1, s);
+        CK(cudaStreamSynchronize(s));
+        uint64_t h1 = 0, h2 = 0;
+        CK(cudaMemcpy(&h1, g_dh, 8, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&h2, g_dh + 1, 8, cudaMemcpyDeviceToHost));
+        fl += h1 != h2;
+      }
+      printf("  C1 sync pairs: %d/24 flaked\n", fl);
+      failures += fl > 0;
+      cudaFree(dy2);
+    }
     cudaFree(da); cudaFree(dsx); cudaFree(dw); cudaFree(dsw); cudaFree(dy1); cudaFree(dlt); cudaFree(dup);
   }
 
