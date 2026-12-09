@@ -304,3 +304,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   (routing rank-128 adapters through `bf16_gemm`) made the 73-frame DiT slower
   (46.60 s -> 51.59 s), so it was reverted. Current 73-frame profile (six steps):
   W4A8 GEMM 24.7 s, dense attention 7.9 s, LoRA branch ~10.9 s, fused quant ~2.8 s.
+- Determinism isolation at 241 frames (coffee prompt, seed 1): with the attention
+  prefetch OFF, two identical renders still differ (latent min/max/mean and frame
+  hashes all differ), and both show the smoky ghosting. The nondeterminism is
+  therefore not (only) in the attention prefetch; it is elsewhere in the long-clip
+  path (GEMM prefetch, arena/async uploads, or atomic reductions are candidates).
+  At 73 frames the same builds are bit-identical. compute-sanitizer is not installed
+  on this machine and Nsight Compute (winget) does not include racecheck.
