@@ -266,3 +266,5 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   The remaining rescale cost is the int32->fp16 conversion and half2 multiply-add
   chain per group; the accumulator register pressure (128 int32 partials plus the
   fp16 accumulator) is what blocks a wider preload.
+- FP32-accumulator rescale variant measured and reverted: 143.4 s vs 56.9 s extrapolated
+  (`bench_dit.cu` rank=32) with 304-352 B register spills. The half2 accumulator stays.
