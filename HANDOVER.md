@@ -507,3 +507,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   row) or better L2 reuse via block scheduling, not MMA throughput. Prefetch-off was
   slower (312ms). GEMM at 87-95 TOPS. DiT @6 steps ~ GEMM 74s + attn 87s + other ~36s;
   <=108s needs structural work on staging/tile sizes, not shape tuning (exhausted).
+- Serpentine experiment: bench_dit with serpentine OFF measured 1.5-3% faster on all
+  shapes (fc1 93.4 vs 94.8ms) but that was a cross-session comparison; a 73f render
+  under OFF measured dit=26.98s vs 22.67s historical baseline (thermal/clock variance
+  across sessions is +-20%, same confound as the flake hunt rates). Inconclusive:
+  reverted to serpentine ON (shipped configuration). Proper A/B needs same-session
+  alternating builds. Attention remains staging/bandwidth bound (PV ablation);
+  query-tile enlargement via warps was already slower at 16 warps in sweep.
