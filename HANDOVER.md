@@ -288,3 +288,9 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   banding corruption. P3/P4 at N=512,K=1024 did not trigger it. Reverted to the
   sx-preload version (wall 261.62 s). Do not retry A=2 without a real-shape correctness
   test (fc1 shape, M=29160) in the property suite.
+- Isolation result for the smem/A2 corruption: with A stages=2 but rescale reading global
+  scales (sx-preload version), the real-shape test (`test_gemm_real.cu`, fc1 shape)
+  fails with the identical wrong values (21/169 sampled outputs). The bug is in the
+  A2 staging itself, not in the shared-memory scales. Reverted to A=3 + sx preload
+  (the verified 261.62 s build). A real-shape correctness test now exists in
+  `sm75_poc/test_gemm_real.cu` and passes on the restored version.
