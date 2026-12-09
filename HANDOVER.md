@@ -416,3 +416,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   fallback (h3_sync_copy16_pred) audit clean on inspection; next: capture the actual
   wrong values at flake positions (stale-tile values vs scaled/garbage) and run a
   rank0 control loop to confirm the SVD stage is the differentiator.
+- Correction: the test_flake rank32 "flakes" were a test artifact - hsx was allocated
+  groups*M but the kernel was given scale_stride=round_up(M,8), so scale reads ran past
+  the allocation into the adjacent output buffer (race-dependent garbage, 1-2 ULP diffs,
+  single-row bands). After fixing the allocation: multiply rank32 0/64, rank0 control
+  0/64, attn 0/64. The two test_det flakes at correct allocations (Phase E multiply
+  rank32 29B, Phase C attn 5B, ~1/150 compares) remain unexplained and much rarer than
+  the artifact. Next: back-to-back hash hunt at the exact Phase E/C configs (29160).

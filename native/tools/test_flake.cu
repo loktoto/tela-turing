@@ -26,6 +26,7 @@ __global__ void diff_kernel(const unsigned short* a, const unsigned short* b, si
 
 static int* g_bad = nullptr;
 static int* g_idxs = nullptr;
+static int g_first_idx = -1;
 static int diff_positions(const char* name, int iter, const void* a, const void* b, size_t bytes, int cols) {
   CK(cudaMemset(g_bad, 0, sizeof(int)));
   diff_kernel<<<1024, 256>>>(static_cast<const unsigned short*>(a), static_cast<const unsigned short*>(b), bytes / 2,
@@ -36,10 +37,23 @@ static int diff_positions(const char* name, int iter, const void* a, const void*
   if (bad) {
     std::vector<int> idxs(std::min(bad, 4096));
     CK(cudaMemcpy(idxs.data(), g_idxs, idxs.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    if (!idxs.empty()) g_first_idx = idxs[0];
     printf("FLAKE %s iter=%d mismatches=%d first positions:", name, iter, bad);
     for (size_t i = 0; i < idxs.size() && i < 10; ++i)
       printf(" (r=%d c=%d)", idxs[i] / cols, idxs[i] % cols);
     printf("\n");
+    for (size_t i = 0; i < idxs.size() && i < 3; ++i) {
+      for (int d = -1; d <= 1; ++d) {
+        const int j = idxs[i] + d;
+        if (j < 0) continue;
+        unsigned short va = 0, vb = 0;
+        CK(cudaMemcpy(&va, static_cast<const unsigned short*>(a) + j, 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&vb, static_cast<const unsigned short*>(b) + j, 2, cudaMemcpyDeviceToHost));
+        const double fa = double(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&va)));
+        const double fb = double(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&vb)));
+        printf("    idx=%d (r=%d c=%d) A=%04x(%.6g) B=%04x(%.6g)\n", j, j / cols, j % cols, va, fa, vb, fb);
+      }
+    }
   }
   return bad;
 }
@@ -58,7 +72,8 @@ int main() {
     for (auto& v : ha) v = std::int8_t(int(rnd() % 255) - 127);
     std::vector<std::uint8_t> hwp(size_t(N) * (K / 2));
     for (auto& v : hwp) v = std::uint8_t(rnd() % 256);
-    std::vector<__half> hsx(size_t(groups) * M), hsw(size_t(groups) * N);
+    const int stride = (M + 7) & ~7;
+    std::vector<__half> hsx(size_t(groups) * stride), hsw(size_t(groups) * N);
     for (auto& v : hsx) v = __float2half(0.005f + float(rnd() % 1000) * 1e-5f);
     for (auto& v : hsw) v = __float2half(0.005f + float(rnd() % 1000) * 1e-5f);
     std::vector<__nv_bfloat16> hlt(size_t(M) * rank), hup(size_t(N) * rank);
@@ -80,7 +95,6 @@ int main() {
     CK(cudaMemcpy(dlt, hlt.data(), hlt.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dup, hup.data(), hup.size() * 2, cudaMemcpyHostToDevice));
     Coded x{};
-    const int stride = (M + 7) & ~7;
     x.rows = M, x.cols = K, x.group_size = group, x.scale_stride = stride, x.rank = rank;
     x.codes = da, x.group_scale = static_cast<const __half*>(dsx);
     x.lora_t = static_cast<const __nv_bfloat16*>(dlt);
@@ -94,9 +108,43 @@ int main() {
       CK(cudaStreamSynchronize(s));
       w4a8::multiply(x, w, static_cast<__nv_bfloat16*>(dy2), s);
       CK(cudaStreamSynchronize(s));
-      flakes += diff_positions("multiply rank32 8820", i, dy1, dy2, size_t(M) * N * 2, N) > 0;
+      const int bad = diff_positions("multiply rank32 8820", i, dy1, dy2, size_t(M) * N * 2, N);
+      flakes += bad > 0;
+      if (bad > 0) {
+        const int r = g_first_idx / N, c = g_first_idx % N;
+        double ref = 0;
+        for (int k = 0; k < K; ++k) {
+          const uint8_t pk = hwp[size_t(c) * (K / 2) + k / 2];
+          const int nib = (k & 1) ? (pk >> 4) : (pk & 0xf);
+          const double wv = nib >= 8 ? nib - 16 : nib;
+          ref += double(ha[size_t(r) * K + k]) * wv * double(__half2float(hsx[size_t(k / group) * stride + r])) *
+                 double(__half2float(hsw[size_t(k / group) * N + c]));
+        }
+        for (int q = 0; q < rank; ++q)
+          ref += double(__bfloat162float(hlt[size_t(r) * rank + q])) *
+                 double(__bfloat162float(hup[size_t(c) * rank + q]));
+        unsigned short va = 0, vb = 0;
+        CK(cudaMemcpy(&va, static_cast<const unsigned short*>(dy1) + g_first_idx, 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&vb, static_cast<const unsigned short*>(dy2) + g_first_idx, 2, cudaMemcpyDeviceToHost));
+        printf("    REF r=%d c=%d ref=%.9g A=%04x(%.9g) B=%04x(%.9g)\n", r, c, ref, va,
+               double(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&va))), vb,
+               double(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&vb))));
+      }
     }
     printf("multiply rank32: %d/%d iters flaked\n", flakes, ITERS);
+    {  // rank0 control: same GEMM without the SVD (lora branch) epilogue
+      x.rank = 0, x.lora_t = nullptr;
+      w.rank = 0, w.lora_up = nullptr;
+      int cflakes = 0;
+      for (int i = 0; i < ITERS; ++i) {
+        w4a8::multiply(x, w, static_cast<__nv_bfloat16*>(dy1), s);
+        CK(cudaStreamSynchronize(s));
+        w4a8::multiply(x, w, static_cast<__nv_bfloat16*>(dy2), s);
+        CK(cudaStreamSynchronize(s));
+        cflakes += diff_positions("multiply rank0 8820", i, dy1, dy2, size_t(M) * N * 2, N) > 0;
+      }
+      printf("multiply rank0 control: %d/%d iters flaked\n", cflakes, ITERS);
+    }
     cudaFree(da); cudaFree(dsx); cudaFree(dw); cudaFree(dsw); cudaFree(dy1); cudaFree(dy2);
     cudaFree(dlt); cudaFree(dup);
   }
