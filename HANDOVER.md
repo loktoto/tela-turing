@@ -328,3 +328,9 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   sums now use unsigned fixed-point atomic adds (exact regardless of order) converted
   back to float afterwards. Two identical 241-frame coffee renders still differ after
   this fix, so this kernel was not the (only) nondeterminism source at long lengths.
+- Launch-blocking isolation: with CUDA_LAUNCH_BLOCKING=1 (every kernel synchronised),
+  two identical 241-frame coffee renders still differ in latent stats and frame hashes.
+  The nondeterminism is therefore intra-kernel, not a cross-kernel async/upload race.
+  Remaining candidates are intra-kernel races in the original (non-prefetch) pipelines
+  or nondeterministic reductions inside library kernels (cuBLASLt split-K in the text
+  encoder). compute-sanitizer racecheck would settle it but needs an admin install.
