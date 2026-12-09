@@ -334,3 +334,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   Remaining candidates are intra-kernel races in the original (non-prefetch) pipelines
   or nondeterministic reductions inside library kernels (cuBLASLt split-K in the text
   encoder). compute-sanitizer racecheck would settle it but needs an admin install.
+- Same-config determinism retested at 73 frames: two identical coffee renders differ
+  in latent stats and frame hashes, so the earlier A/B/C identity at 73 frames was
+  luck, not proof of determinism. The nondeterminism exists at all lengths, is
+  intra-kernel (launch-blocking does not remove it), is not in either prefetch, the
+  denominator guard, or the fixed prompt-attention capture. Remaining candidates:
+  library GEMM split-K reductions (text encoder) or uninitialised/stale buffer reads
+  in the DiT stack. No float atomicAdd remains in the nn/flash/norm paths (spark
+  histogram atomics are integer and unused here).
