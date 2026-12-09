@@ -1328,3 +1328,4 @@ void branch_gate(std::span<const Factors> factors, linear::Input input, const __
 }
 
 }
+

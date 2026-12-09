@@ -234,3 +234,8 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   on the 73-frame profile; build succeeds.
 - Scale preloading in the w4a8 GEMM rescale was tried and reverted (69.9 s vs 58.8 s
   extrapolated in `bench_dit.cu`): register pressure made it slower.
+- cuBLAS paths measured and rejected: cuBLASLt has no INT8 algorithm for sm_75 at these
+  shapes, and the FP16/BF16-out variant of `bf16_gemm` ran slower than the scaled tiled
+  kernel (35.6 s vs 26.1 s extrapolated in `bench_branch.cu`), so it was removed again.
+  cuBLAS FP16 with FP32 output reaches 41-43 TFLOPS on the large-K shapes
+  (`bench_cublas2.cu`), but the BF16-output epilogue does not.
