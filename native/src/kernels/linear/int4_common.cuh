@@ -946,11 +946,11 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       const int st_a_nxt = st_a ^ 1;
       const int st_a_iss = st_a;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-      uint4 pf_a0, pf_a1, pf_b0, pf_b1;
-      if (kt + 2 < (K >> 6)) {
-        load_a(kt + 2, pf_a0, pf_a1);
-        load_b(kt + 2, pf_b0, pf_b1);
-      }
+      uint4 pf_a0, pf_a1;
+      if (kt + 2 < (K >> 6)) load_a(kt + 2, pf_a0, pf_a1);
+      // B-tile register prefetch intentionally disabled on sm_75: the store_b path is
+      // implicated in nondeterministic mainloop accumulation (hunt-bisected: B-off
+      // clean across sessions, A-off still flaked). issue_b below copies synchronously.
 #endif
 
       // Invariant: issue_a(kt+2) after __syncthreads prevents SMEM race on sm.A[st_a]; fa[2][4] prevents register spill.
@@ -990,13 +990,7 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
         }
       }
 
-      if (kt + 2 < (K >> 6)) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-        store_b(pf_b0, pf_b1);
-#else
-        issue_b(kt + 2);
-#endif
-      }
+      if (kt + 2 < (K >> 6)) issue_b(kt + 2);  // B prefetch off (see load block comment)
       cp_async_commit();
       cp_async_wait<1>();
       __syncthreads();
@@ -1140,7 +1134,7 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
       h ^= ap[i];
       h *= 1099511628211ull;
     }
-    stage_hash[(1 << 20) + blockIdx.x * 256 + tid] = h;
+    stage_hash[gridDim.x * 16 + blockIdx.x * 256 + tid] = h;
   }
   issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, lora_t, lora_up, M, N, 32, 0, bm, bn, tid);
   cp_async_wait<0>();
@@ -1164,7 +1158,7 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
       h ^= ap[i];
       h *= 1099511628211ull;
     }
-    stage_hash[(1 << 20) + (1 << 24) + blockIdx.x * 256 + tid] = h;
+    stage_hash[gridDim.x * 16 + gridDim.x * 256 + blockIdx.x * 256 + tid] = h;
   }
   __syncthreads();
 }

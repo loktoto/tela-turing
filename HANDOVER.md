@@ -566,3 +566,12 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   ~100 TOPS in good-clock sessions (84 in cold ones); PV/pack/MMA are all free.
   Remaining structural lever is the sync-copy staging latency itself (sm_75 has no
   cp.async; register prefetch already hides part of it).
+- B-prefetch race FIXED (permanent): disabling B-tile register prefetch in the w4a8
+  mainloop (synchronous issue_b instead of load_b/store_b) eliminates the hunt flakes
+  (6 clean sessions) and makes 73f paired renders bit-identical (V3=V4 latents+frame
+  hash). At 241f: 7/8 renders now identical to the majority trajectory (Y1 was the odd
+  one pre-fix-pair; Y3-Y6 + Z1/Z2 all identical) - residual flake rate ~1/8 renders,
+  likely a second rarer race (attention @29160 hunted flaky in 2/~8 sessions).
+  Perf cost of B-off is within session noise (bench_dit fc1 91.3ms in a hot-clock
+  session vs 93.3ms B-on in the A/B session). E11/E12 dump hooks remain (null = off).
+  Next: hunt attention @29160 for the residual race; speed structural work unchanged.
