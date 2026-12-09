@@ -494,3 +494,9 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   Remaining hypotheses: ldmatrix read path, mainloop store_a/store_b barrier asymmetry,
   or session/clock-dependent timing windows. Decision pending: accept staging version
   + move to speed work, ship direct-global SVD (slow), or keep hunting with E11.
+- Speed baseline re-measured: GEMM 87-95 TOPS (fc1 94.8), attention 289ms/84 TOPS @29160
+  (12x3 already optimal in shape sweep; 8x4 crashes). Attention register-prefetch OFF
+  experiment: 312ms vs 289ms ON - prefetch kept (reverted, bench+property tests re-verified
+  289.87ms, 10/10 PASS). DiT budget @6 steps ~197s = GEMM ~74s + attention ~87s + other
+  ~36s; reaching <=108s needs ~130+ TOPS on both GEMM and attention (structural work,
+  not shape tuning). Race hunt remains open (session-varying flake rates).
