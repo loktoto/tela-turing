@@ -478,3 +478,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   (synccheck running), uninitialized arena reads in the full pipeline (initcheck on a
   real render), or the bf16 MMA core itself (E6 direct-global bypass was clean x2
   sessions but ~50% slower DiT; E9 kept the MMA core and still flaked 1/24).
+- Synccheck clean (0 errors) on multiply+swiglu+attention @8820. E10 (scalar FMA from
+  smem stage, bypassing ldmatrix+MMA core, CPU-correct) still flaked - and C2
+  (lora_up=nullptr, SVD skipped) flaked for the first time (5 hashes/48) in the same
+  session. Flake rates vary strongly per session (thermal/clock state?), which
+  confounds single-session diagnostics: E5/E6/E9 "clean" sessions may be luck.
+  E10 reverted; tree back to original staging+ldmatrix. Next decisive steps:
+  racecheck at 29160 (slow), clock-locked hunt sessions (admin), or accept the
+  session-variance and fix by construction (direct-global SVD + mainloop audit).
