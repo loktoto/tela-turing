@@ -397,3 +397,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   fold_smooth_lora_down/transpose_scale are load-time elementwise kernels (audited clean).
   Still untested in isolation: dense attention with rope + qk-norm + permuted order at
   73f rows (8820), and GEMM/quantize at 8820-row shapes. Next: Phase I attention-real.
+- test_det Phase I/J (PASS): dense attention in real pipeline configuration (unified QKV,
+  Input::qkv, rope + q/k norm, random permuted order, queries=8000<rows) at 8820 rows is
+  bit-deterministic, as are GEMM/multiply_swiglu and production quantize_norm at 8820 rows
+  (tail tiles; scale_stride must be round_up(rows,8) as in production). Every major kernel
+  family is now proven deterministic in isolation at both 29160 and 8820 rows. The remaining
+  end-to-end race is composition-level: prime suspect is async qkv-stats D2H in plan::finish
+  vs host-side plan reads in begin_block/make (binary coin-flip fits a missing wait), or
+  nn::Ctx arena slice stale reads. Next: audit wait_d2h call sites vs stats consumers.

@@ -490,6 +490,175 @@ int main() {
     cudaFree(dranges); cudaFree(drowmod);
   }
 
+  // ---- Phase I: dense attention in real pipeline configuration at 73f rows:
+  // unified QKV buffer, Input::qkv, rope + q/k norm weights, permuted order, queries<=rows.
+  {
+    printf("Phase I: dense attention real-config determinism (rows=8820)\n");
+    const int rows = 8820, heads = 56, hd = 128;
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    h3::attn::Device dev{prop.multiProcessorCount, prop.sharedMemPerMultiprocessor, size_t(prop.l2CacheSize)};
+    const size_t n_el = size_t(rows) * heads * hd, n_qkv = 3 * n_el;
+    __nv_bfloat16 *dqkv, *o1, *o2, *dqn, *dkn, *drope;
+    CK(cudaMalloc(&dqkv, n_qkv * 2));
+    CK(cudaMalloc(&o1, n_el * 2));
+    CK(cudaMalloc(&o2, n_el * 2));
+    CK(cudaMalloc(&dqn, size_t(hd) * 2));
+    CK(cudaMalloc(&dkn, size_t(hd) * 2));
+    CK(cudaMalloc(&drope, size_t(rows) * hd * 2));
+    {
+      std::vector<__nv_bfloat16> hq(n_qkv), hr(size_t(rows) * hd), hn(hd);
+      for (auto& v : hq) v = __float2bfloat16_rn(float(int(rnd() % 2000) - 1000) / 250.0f);
+      for (auto& v : hr) v = __float2bfloat16_rn(float(int(rnd() % 2000) - 1000) / 1000.0f);
+      for (auto& v : hn) v = __float2bfloat16_rn(0.5f + float(rnd() % 1000) * 0.001f);
+      CK(cudaMemcpy(dqkv, hq.data(), n_qkv * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(drope, hr.data(), hr.size() * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dqn, hn.data(), size_t(hd) * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dkn, hn.data(), size_t(hd) * 2, cudaMemcpyHostToDevice));
+    }
+    std::vector<int> perm(rows);
+    for (int i = 0; i < rows; ++i) perm[i] = i;
+    for (int i = rows - 1; i > 0; --i) {
+      const int j = int(rnd() % unsigned(i + 1));
+      std::swap(perm[i], perm[j]);
+    }
+    std::vector<std::int32_t> h_order(size_t(heads) * rows);
+    for (int h = 0; h < heads; ++h)
+      for (int r = 0; r < rows; ++r) h_order[size_t(h) * rows + r] = perm[r];
+    std::int32_t* order = nullptr;
+    CK(cudaMalloc(&order, h_order.size() * 4));
+    CK(cudaMemcpy(order, h_order.data(), h_order.size() * 4, cudaMemcpyHostToDevice));
+    const long long width = 1LL * heads * hd;
+    h3::attn::Source src{};
+    src.q = dqkv, src.k = dqkv + width, src.v = dqkv + 2 * width;
+    src.row_stride = 3 * width, src.head_stride = hd;
+    src.input = h3::attn::Input::qkv;
+    src.q_norm = dqn, src.k_norm = dkn, src.rope = drope;
+    src.eps = 1e-6f, src.queries = rows;
+    const h3::attn::Path path = h3::attn::Path::mma_int8;
+    const std::size_t ws_bytes = h3::attn::dense_bytes(path, rows, heads);
+    void* ws = nullptr;
+    CK(cudaMalloc(&ws, ws_bytes));
+    h3::attn::DenseOperands ops = h3::attn::carve_dense(path, ws, rows, heads);
+    h3::attn::Shape shape = h3::attn::pick_shape(path, dev);
+    printf("  shape %d warps x %d stages, ws %.1f MB\n", shape.warps, shape.stages, ws_bytes / 1048576.0);
+    h3::attn::prepare_dense(path, src, order, rows, heads, ops, s);
+    h3::attn::run_dense(path, src, order, rows, heads, ops, shape, o1, s);
+    CK(cudaStreamSynchronize(s));
+    h3::attn::prepare_dense(path, src, order, rows, heads, ops, s);
+    h3::attn::run_dense(path, src, order, rows, heads, ops, shape, o2, s);
+    CK(cudaStreamSynchronize(s));
+    failures += cmp_bytes(o1, o2, n_el * 2, "attn real-config prep+run") != 0;
+    src.queries = 8000;
+    CK(cudaMemsetAsync(o1, 0, n_el * 2, s));
+    CK(cudaMemsetAsync(o2, 0, n_el * 2, s));
+    h3::attn::prepare_dense(path, src, order, rows, heads, ops, s);
+    h3::attn::run_dense(path, src, order, rows, heads, ops, shape, o1, s);
+    CK(cudaStreamSynchronize(s));
+    h3::attn::prepare_dense(path, src, order, rows, heads, ops, s);
+    h3::attn::run_dense(path, src, order, rows, heads, ops, shape, o2, s);
+    CK(cudaStreamSynchronize(s));
+    failures += cmp_bytes(o1, o2, n_el * 2, "attn real-config q8000") != 0;
+    cudaFree(dqkv); cudaFree(o1); cudaFree(o2); cudaFree(dqn); cudaFree(dkn); cudaFree(drope);
+    cudaFree(order); cudaFree(ws);
+  }
+
+  // ---- Phase J: GEMM + production quantize_norm at 73f rows (8820, non-tile-multiple)
+  {
+    printf("Phase J: determinism at rows=8820 (tail tiles)\n");
+    const int M = 8820, N = 28672, K = 5376, group = 256, groups = K / group, rank = 32;
+    const int stride = (M + 7) & ~7;  // production align_stride(rows) = round_up(rows, 8)
+    std::vector<std::int8_t> ha(size_t(M) * K);
+    for (auto& v : ha) v = std::int8_t(int(rnd() % 255) - 127);
+    std::vector<std::uint8_t> hwp(size_t(N) * (K / 2));
+    for (auto& v : hwp) v = std::uint8_t(rnd() % 256);
+    std::vector<__half> hsx(size_t(groups) * stride), hsw(size_t(groups) * N);
+    for (auto& v : hsx) v = __float2half(0.005f + float(rnd() % 1000) * 1e-5f);
+    for (auto& v : hsw) v = __float2half(0.005f + float(rnd() % 1000) * 1e-5f);
+    void *da, *dsx, *dw, *dsw, *dy1, *dy2;
+    CK(cudaMalloc(&da, ha.size()));
+    CK(cudaMalloc(&dsx, hsx.size() * 2));
+    CK(cudaMalloc(&dw, hwp.size()));
+    CK(cudaMalloc(&dsw, hsw.size() * 2));
+    CK(cudaMalloc(&dy1, size_t(M) * N * 2));
+    CK(cudaMalloc(&dy2, size_t(M) * N * 2));
+    CK(cudaMemcpy(da, ha.data(), ha.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dsx, hsx.data(), hsx.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dw, hwp.data(), hwp.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dsw, hsw.data(), hsw.size() * 2, cudaMemcpyHostToDevice));
+    Coded x{};
+    x.rows = M, x.cols = K, x.group_size = group, x.scale_stride = stride, x.rank = 0;
+    x.codes = da, x.group_scale = static_cast<const __half*>(dsx);
+    Weight w{};
+    w.rows = N, w.cols = K, w.group_size = group, w.rank = 0;
+    w.codes = dw, w.w_scale = static_cast<const __half*>(dsw);
+    w4a8::multiply(x, w, static_cast<__nv_bfloat16*>(dy1), s);
+    CK(cudaStreamSynchronize(s));
+    w4a8::multiply(x, w, static_cast<__nv_bfloat16*>(dy2), s);
+    CK(cudaStreamSynchronize(s));
+    failures += cmp_bytes(dy1, dy2, size_t(M) * N * 2, "multiply 8820") != 0;
+    w4a8::multiply_swiglu(x, w, static_cast<__nv_bfloat16*>(dy1), s);
+    CK(cudaStreamSynchronize(s));
+    w4a8::multiply_swiglu(x, w, static_cast<__nv_bfloat16*>(dy2), s);
+    CK(cudaStreamSynchronize(s));
+    failures += cmp_bytes(dy1, dy2, size_t(M) * (N / 2) * 2, "multiply_swiglu 8820") != 0;
+    cudaFree(da); cudaFree(dsx); cudaFree(dw); cudaFree(dsw); cudaFree(dy1); cudaFree(dy2);
+
+    std::vector<__nv_bfloat16> hx(size_t(M) * K);
+    for (auto& v : hx) v = __float2bfloat16_rn(float(int(rnd() % 2000) - 1000) / 250.0f);
+    void *dx1, *dx2, *dw1, *dsc, *dsh, *dsm, *dld, *mem1, *mem2, *dranges;
+    CK(cudaMalloc(&dx1, hx.size() * 2));
+    CK(cudaMalloc(&dx2, hx.size() * 2));
+    CK(cudaMalloc(&dw1, size_t(K) * 2));
+    CK(cudaMalloc(&dsc, size_t(2) * K * sizeof(float)));
+    CK(cudaMalloc(&dsh, size_t(2) * K * sizeof(float)));
+    CK(cudaMalloc(&dsm, size_t(K) * 2));
+    CK(cudaMalloc(&dld, size_t(rank) * K * 2));
+    CK(cudaMalloc(&mem1, size_t(192) << 20));
+    CK(cudaMalloc(&mem2, size_t(192) << 20));
+    CK(cudaMalloc(&dranges, 2 * sizeof(h3::norm::Range)));
+    {
+      std::vector<__nv_bfloat16> ones(K, __float2bfloat16_rn(1.0f)), sm(K);
+      std::vector<float> sc(size_t(2) * K), sh(size_t(2) * K);
+      std::vector<__nv_bfloat16> ld(size_t(rank) * K);
+      std::vector<h3::norm::Range> rg{{0, 4000, 0}, {4000, M, 1}};
+      for (auto& v : sm) v = __float2bfloat16_rn(0.9f + float(rnd() % 200) * 0.001f);
+      for (auto& v : ld) v = __float2bfloat16_rn(float(int(rnd() % 200) - 100) * 0.0005f);
+      for (auto& v : sc) v = float(int(rnd() % 200) - 100) * 0.001f;
+      for (auto& v : sh) v = float(int(rnd() % 200) - 100) * 0.005f;
+      CK(cudaMemcpy(dw1, ones.data(), size_t(K) * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dsm, sm.data(), size_t(K) * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dld, ld.data(), ld.size() * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dsc, sc.data(), sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dsh, sh.data(), sh.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dranges, rg.data(), rg.size() * sizeof(h3::norm::Range), cudaMemcpyHostToDevice));
+    }
+    Weight wq{};
+    wq.rows = N, wq.cols = K, wq.group_size = group, wq.rank = rank;
+    wq.smooth_scale = static_cast<const __nv_bfloat16*>(dsm);
+    wq.lora_down = static_cast<const __nv_bfloat16*>(dld);
+    Norm nrm{};
+    nrm.weight = static_cast<const __nv_bfloat16*>(dw1);
+    nrm.eps = 1e-6f;
+    nrm.scale = static_cast<const float*>(dsc);
+    nrm.shift = static_cast<const float*>(dsh);
+    nrm.stride = K;
+    nrm.ranges = static_cast<const h3::norm::Range*>(dranges);
+    nrm.count = 2;
+    CK(cudaMemcpy(dx1, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx2, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    Coded c1 = w4a8::quantize_norm(nrm, static_cast<__nv_bfloat16*>(dx1), 0, M, K, wq, mem1, nullptr, s);
+    CK(cudaStreamSynchronize(s));
+    Coded c2 = w4a8::quantize_norm(nrm, static_cast<__nv_bfloat16*>(dx2), 0, M, K, wq, mem2, nullptr, s);
+    CK(cudaStreamSynchronize(s));
+    failures += cmp_bytes(c1.codes, c2.codes, size_t(M) * K, "quant_norm prod 8820 codes") != 0;
+    failures += cmp_bytes(c1.group_scale, c2.group_scale, size_t(groups) * c1.scale_stride * 2,
+                          "quant_norm prod 8820 scales") != 0;
+    failures += cmp_bytes(c1.lora_t, c2.lora_t, size_t(M) * rank * 2, "quant_norm prod 8820 lora_t") != 0;
+    cudaFree(dx1); cudaFree(dx2); cudaFree(dw1); cudaFree(dsc); cudaFree(dsh); cudaFree(dsm); cudaFree(dld);
+    cudaFree(mem1); cudaFree(mem2); cudaFree(dranges);
+  }
+
   printf("\nDET-TEST: %s (%d failing phases)\n", failures ? "FAIL" : "PASS", failures);
   return failures != 0;
 }
