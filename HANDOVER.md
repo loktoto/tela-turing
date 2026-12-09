@@ -575,3 +575,8 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   Perf cost of B-off is within session noise (bench_dit fc1 91.3ms in a hot-clock
   session vs 93.3ms B-on in the A/B session). E11/E12 dump hooks remain (null = off).
   Next: hunt attention @29160 for the residual race; speed structural work unchanged.
+- Residual 241f race hunt: attention prefetch OFF still flakes (M2 session 2), so the
+  dense-attention residual race is not in store_next either. Attn prefetch restored
+  (bin verified). Racecheck on single attention launch @29160 running in background
+  (sh_25ce14ada001ZKWHn05hA5F3GH, log race29a.log) - result pending. B-off fix remains
+  the main determinism win (73f bit-identical, 241f 7/8 identical).
