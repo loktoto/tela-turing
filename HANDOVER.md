@@ -268,3 +268,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   fp16 accumulator) is what blocks a wider preload.
 - FP32-accumulator rescale variant measured and reverted: 143.4 s vs 56.9 s extrapolated
   (`bench_dit.cu` rank=32) with 304-352 B register spills. The half2 accumulator stays.
+- Ghosting A/B isolation (coffee prompt, seed 1): at 73 frames the prefetch/ClampDen
+  variants A (prefetch on, ClampDen on), B (prefetch on, ClampDen off) and C (prefetch
+  off, ClampDen on) are bit-identical (same SHA256 frames). At 241 frames both the
+  prefetch-on build (D241) and the prefetch-off build (C241) show the smoky double
+  image, with different latents, so neither the attention prefetch nor the denominator
+  guard is the sole cause; the trigger is length/timing dependent (consistent with the
+  intermittent all-inf latent failures on long clips). The six-step kiss renders at
+  241 frames are clean. Root cause remains open.
