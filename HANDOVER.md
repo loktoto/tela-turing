@@ -342,3 +342,7 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   library GEMM split-K reductions (text encoder) or uninitialised/stale buffer reads
   in the DiT stack. No float atomicAdd remains in the nn/flash/norm paths (spark
   histogram atomics are integer and unused here).
+- Fused-quant bisect blocked: disabling the fused q256 lora_down path in
+  `quantize_norm_impl` falls back to `run_lora_down` (cuBLASLt), which fails with
+  status 7 on sm_75 shapes. The fused kernels are therefore not easily bisectable
+  this way; they also contain no float atomics (direct per-row stores).
