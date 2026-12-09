@@ -294,3 +294,9 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   A2 staging itself, not in the shared-memory scales. Reverted to A=3 + sx preload
   (the verified 261.62 s build). A real-shape correctness test now exists in
   `sm75_poc/test_gemm_real.cu` and passes on the restored version.
+- A2 staging fixed: with two A stages the prefetched tile kt+2 lands in the buffer just
+  consumed, but the second MMA block in the same iteration still reads that buffer.
+  Moving `store_a` to the end of the sub-iteration (after both MMA blocks) with a barrier
+  before and after it fixes the corruption the real-shape test exposed (21/169 sampled
+  outputs bad -> 0/169). Full render: DiT 226.78 s -> 197.23 s, wall 261.62 s -> 231 s
+  (`POV-480p-clean5`), 240 distinct frames, frame 120 clean.

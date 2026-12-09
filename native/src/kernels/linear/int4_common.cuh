@@ -728,9 +728,11 @@ inline constexpr int kBK = 64;
 inline constexpr int kThreads = 256;
 
 struct SmemMain {
-  alignas(128) std::int8_t A[3][kBM * kBK];
+  alignas(128) std::int8_t A[2][kBM * kBK];
   alignas(128) std::int8_t B_s8[2][kBN * kBK];
   alignas(128) uint4 B_raw[2][kThreads];
+  alignas(128) __half sA[3][kBM];
+  alignas(128) __half sB[3][kBN];
 };
 
 __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr, bool pred) {
@@ -824,7 +826,18 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
     cp_async_l2(&sm.B_raw[0][tid], q_w + wide_off(br0, K >> 1, k_col), (vmask & 4u) != 0);
     cp_async_l2(&sm.B_raw[1][tid], q_w + wide_off(br1, K >> 1, k_col), (vmask & 8u) != 0);
   };
-  auto issue_scales = [&](int, int) {};
+  auto issue_scales = [&](int g, int sst) {
+    if (tid < 16) {
+      const int r = tid * 8;
+      const bool pred = (bm + r) < M;
+      cp_async_l2(&sm.sA[sst][r], s_x + wide_off(g, s_x_stride, pred ? (bm + r) : 0), pred);
+    } else if (tid < 48) {
+      const int r = (tid - 16) * 8;
+      const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, N >> 1, r);
+      const int gr = map_n_row<IsDualSwiGLU>(bn, N >> 1, r);
+      cp_async_l2(&sm.sB[sst][r], w_scale + wide_off(g, N, pred ? gr : 0), pred);
+    }
+  };
   // sm_75 has no cp.async, so issue_a/issue_b would stall on the global load right where they
   // are called. Split them into a load (into registers) and a store: the loads are issued at the
   // top of the K-tile iteration and the stores stay where the issues were, so the LDG latency is
@@ -898,38 +911,17 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
   for (int g = 0; g < (K / GroupSize); ++g) {
     const int sst_nxt = (sst == 2) ? 0 : (sst + 1);
 
-    auto wsc = [&](int idx) -> __half {
-      if (!valid_n_row<IsDualSwiGLU>(bn, N, N >> 1, idx)) return __float2half(0.f);
-      return w_scale[wide_off(g, N, std::size_t(map_n_row<IsDualSwiGLU>(bn, N >> 1, idx)))];
-    };
-    auto xsc = [&](int idx) -> __half {
-      return (bm + idx < M) ? s_x[wide_off(g, s_x_stride, std::size_t(bm + idx))] : __float2half(0.f);
-    };
-    // Preload only the activation scales: they are re-read for every ni2 otherwise.
-    const int wm_pre = (tid >> 7) & 1;
-    const int gid_pre = (tid & 31) >> 2;
-    __half xs_pre[4][2];
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      const int r0 = wm_pre * 64 + mi * 16 + gid_pre;
-      xs_pre[mi][0] = xsc(r0);
-      xs_pre[mi][1] = xsc(r0 + 8);
-    }
-
     auto rescale_ni2 = [&](int p_ni2) {
-      const int wm = (tid >> 7) & 1, wn = (tid >> 5) & 3;
+      const int wn = (tid >> 5) & 3;
       const int gid = (tid & 31) >> 2, t4 = tid & 3;
       const int p0 = p_ni2 * 2, p1 = p0 + 1;
-      // Scales read directly from global memory (sA/sB buffers removed to fit
-      // Turing's 64 KB dynamic shared-memory limit).
-      const int ib0 = warp_n_base<IsDualSwiGLU>(wn, p0) + t4 * 2;
-      const int ib1 = warp_n_base<IsDualSwiGLU>(wn, p1) + t4 * 2;
-      const __half2 sw0 = __halves2half2(wsc(ib0), wsc(ib0 + 1));
-      const __half2 sw1 = __halves2half2(wsc(ib1), wsc(ib1 + 1));
+      const __half2 sw0 = *reinterpret_cast<const __half2*>(&sm.sB[sst][warp_n_base<IsDualSwiGLU>(wn, p0) + t4 * 2]);
+      const __half2 sw1 = *reinterpret_cast<const __half2*>(&sm.sB[sst][warp_n_base<IsDualSwiGLU>(wn, p1) + t4 * 2]);
 #pragma unroll
       for (int mi = 0; mi < 4; ++mi) {
-        const __half2 s0 = __half2half2(xs_pre[mi][0]);
-        const __half2 s1 = __half2half2(xs_pre[mi][1]);
+        const int r0 = ((tid >> 7) & 1) * 64 + mi * 16 + gid;
+        const __half2 s0 = __half2half2(sm.sA[sst][r0]);
+        const __half2 s1 = __half2half2(sm.sA[sst][r0 + 8]);
         acc_h2[mi][p0][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p0][0]), i32_div1024(d[mi][p0][1])), sw0), s0, acc_h2[mi][p0][0]);
         acc_h2[mi][p0][1] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p0][2]), i32_div1024(d[mi][p0][3])), sw0), s1, acc_h2[mi][p0][1]);
         acc_h2[mi][p1][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p1][0]), i32_div1024(d[mi][p1][1])), sw1), s0, acc_h2[mi][p1][0]);
@@ -941,8 +933,8 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
     for (int sub = 0; sub < kTilesPerGroup; ++sub) {
       const int kt = g * kTilesPerGroup + sub;
       const int st_b = kt & 1;
-      const int st_a_nxt = (st_a == 2) ? 0 : (st_a + 1);
-      const int st_a_iss = (st_a_nxt == 2) ? 0 : (st_a_nxt + 1);
+      const int st_a_nxt = st_a ^ 1;
+      const int st_a_iss = st_a;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
       uint4 pf_a0, pf_a1, pf_b0, pf_b1;
       if (kt + 2 < (K >> 6)) {
@@ -999,13 +991,6 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       cp_async_wait<1>();
       __syncthreads();
       if (sub == 0 && g + 1 < (K / GroupSize)) issue_scales(g + 1, sst_nxt);
-      if (kt + 2 < (K >> 6)) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-        store_a(st_a_iss, pf_a0, pf_a1);
-#else
-        issue_a(kt + 2, st_a_iss);
-#endif
-      }
       cp_async_commit();
 
 #pragma unroll
@@ -1038,6 +1023,21 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
         }
       }
       if (sub == kTilesPerGroup - 1) rescale_ni2(3);
+      // With two A stages the prefetched tile kt+2 lands in the buffer just consumed, so it
+      // must wait until both MMA blocks above are done reading it; the barrier after the store
+      // publishes it to the next tiles' ldmatrix reads.
+      __syncthreads();
+      if (kt + 2 < (K >> 6)) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        store_a(st_a_iss, pf_a0, pf_a1);
+#else
+        issue_a(kt + 2, st_a_iss);
+#endif
+      }
+      cp_async_commit();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      __syncthreads();
+#endif
       st_a = st_a_nxt;
     }
     sst = sst_nxt;
@@ -1279,3 +1279,4 @@ __device__ __forceinline__ void store_epilogue_256(__nv_bfloat16* sC, const floa
 }
 
 }
+
