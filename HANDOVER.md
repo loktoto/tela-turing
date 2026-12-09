@@ -360,3 +360,15 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   quant_norm / W4A8 GEMM / dense attention) at real shapes; P4 determinism is only
   covered at M=2048,N=512,K=1024. Next: real-shape run-twice bit-identity tests
   (fc1 29160x28672x5376) per kernel.
+- Real-shape per-kernel determinism (`native/tools/test_det.cu`, run-twice bit-compare,
+  PASS all): w4a8 multiply + multiply_swiglu at fc1 29160x28672x5376 (also with rank-32
+  lora branch epilogue), fused quantize_norm g21 path (codes/scales/lora_t/norm_out),
+  plain quantize at fc2 29160x14336, dense attention prep+run and run at 29160 rows x
+  56 heads (12x3 shape), multiply_gate at fc2 29160x5376x14336. Isolated kernels are
+  bit-deterministic at real shapes with synthetic data. Float-atomic audit: no
+  atomicAdd remains in nn/, models/h3/, lora/ or dense attention (remaining sites are
+  offline calibrate/hessian and VAE conv moments). The end-to-end nondeterminism must
+  therefore live in untested small kernels (norm/rope/modulation/sampler), data-dependent
+  paths (mod ranges, chunked `begin`, gate tables), stale arena reads, or per-run config
+  selection. Next: CUPTI kernel-sequence diff between two renders, then per-block hash
+  bisection of the first DiT step.
