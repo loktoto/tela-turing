@@ -486,3 +486,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   E10 reverted; tree back to original staging+ldmatrix. Next decisive steps:
   racecheck at 29160 (slow), clock-locked hunt sessions (admin), or accept the
   session-variance and fix by construction (direct-global SVD + mainloop audit).
+- E11 stage-dump (per-block SVD smem checksums via GemmArgs stage_hash hook, nullptr in
+  production): 48/48 launches clean in one session (stage and output both identical).
+  Inconclusive: flake rates vary per session and the dump loop itself perturbs timing.
+  Hooks kept in tree (zero cost when stage_hash=nullptr). Sanitizers all clean at
+  8820 (racecheck/memcheck/synccheck/initcheck) and racecheck clean at 29160 GEMM.
+  Remaining hypotheses: ldmatrix read path, mainloop store_a/store_b barrier asymmetry,
+  or session/clock-dependent timing windows. Decision pending: accept staging version
+  + move to speed work, ship direct-global SVD (slow), or keep hunting with E11.

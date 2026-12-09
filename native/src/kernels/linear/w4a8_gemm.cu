@@ -24,6 +24,11 @@ union SmemUnion {
 };
 
 constexpr std::size_t kSmemBytes = sizeof(SmemUnion);
+
+unsigned long long*& svd_stage_hash_ptr() {  // DIAG E11 host-side hook
+  static unsigned long long* p = nullptr;
+  return p;
+}
 // Turing (sm_75) caps dynamic shared memory at 65536 B; keep the union within it.
 static_assert(kSmemBytes <= 65536);
 
@@ -39,6 +44,7 @@ struct GemmArgs {
   Gate gate;
   int M, N, K, s_x_stride, rank;
   bool n_serpentine;
+  unsigned long long* stage_hash = nullptr;  // DIAG E11
 };
 
 template <bool IsDualSwiGLU>
@@ -119,7 +125,7 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
   const int bm = static_cast<int>(tm_tn >> 16) * kBM;
   const int bn = static_cast<int>(tm_tn & 0xffffu) * (kDual ? 128 : kBN);
   if (a.rank > 0 && a.lora_t != nullptr && a.lora_up != nullptr) {
-    if (a.rank == 32) add_svd_r32<kDual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
+    if (a.rank == 32) add_svd_r32<kDual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc, a.stage_hash);
     else add_svd_generic<kDual>(sm.svd, a.lora_t, a.lora_up, a.M, a.N, bm, bn, a.rank, acc);
   }
 
@@ -139,7 +145,7 @@ void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
 
   GemmArgs args{static_cast<const std::int8_t*>(x.codes), x.group_scale, x.lora_t,
                 static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate,
-                x.rows, w.rows, w.cols, x.scale_stride, w.rank, use_n_serpentine_swizzle(dev)};
+                x.rows, w.rows, w.cols, x.scale_stride, w.rank, use_n_serpentine_swizzle(dev), svd_stage_hash_ptr()};
   gemm_kernel<Epilogue, GroupSize, HasBias><<<grid, kThreads, kSmemBytes, stream>>>(args);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -176,5 +182,8 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   launch_gemm<EpilogueKind::DualSwiGLU>(x, w, y, Gate{}, stream);
 }
+
+// DIAG E11: test hook for per-block SVD stage checksums (nullptr disables).
+void set_svd_stage_hash_ptr(unsigned long long* p) { svd_stage_hash_ptr() = p; }
 
 }

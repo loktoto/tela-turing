@@ -1129,13 +1129,24 @@ __device__ __forceinline__ void issue_bf16_stage_r32(std::uint8_t* stage_base, c
 template <bool IsDualSwiGLU>
 __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_bfloat16* lora_t,
                                             const __nv_bfloat16* lora_up, int M, int N, int bm, int bn,
-                                            float (&acc)[4][8][4]) {
+                                            float (&acc)[4][8][4], unsigned long long* stage_hash = nullptr) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int wm = warp >> 2, wn = warp & 3;
   issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, lora_t, lora_up, M, N, 32, 0, bm, bn, tid);
   cp_async_wait<0>();
   __syncthreads();
+  if (tid == 0 && stage_hash) {  // DIAG E11: per-chunk stage checksums (8 chunks x 3072B)
+    const unsigned short* sp = reinterpret_cast<const unsigned short*>(smem_raw);
+    for (int c = 0; c < 8; ++c) {
+      unsigned long long h = 1469598103934665603ull;
+      for (int i = c * 1536; i < (c + 1) * 1536; ++i) {
+        h ^= sp[i];
+        h *= 1099511628211ull;
+      }
+      stage_hash[blockIdx.x * 8 + c] = h;
+    }
+  }
   mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw, wm, wn, lane, acc);
   __syncthreads();
 }
