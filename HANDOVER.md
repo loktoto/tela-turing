@@ -346,3 +346,17 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   `quantize_norm_impl` falls back to `run_lora_down` (cuBLASLt), which fails with
   status 7 on sm_75 shapes. The fused kernels are therefore not easily bisectable
   this way; they also contain no float atomics (direct per-row stores).
+- Conditioning-hash isolation (M1/M2, coffee 73f): `cond_hash` over the exact prompt
+  conditioning handed to the DiT (states/tags/attn captures) is bit-identical across
+  paired renders (states=d7659ce1d609a333), while `dit_latent` still differs. The text
+  encoder is deterministic; the nondeterminism is inside the DiT forward pass.
+- Fixed-point LoRA partials: the fc2_lora_t float atomicAdd epilogues
+  (`epilogue_lora_down_r32`, `swiglu_quant_subtile`) are replaced by exact fixed-point
+  integer atomics (`atomic_add_lora_fixed`, scale 2^16) with inverse scaling in
+  `reduce_lora_t_r32_kernel` / `cast_f32_to_bf16_kernel`. NOTE: the tested config logs
+  `swiglu_quant=OFF(group_rank)`, so this path is inactive there; M3/M4 still differ
+  (mean 0.07973 vs 0.07976). The g21 fused-quant kernel audit found correct barriers at
+  every smem reuse. Remaining nondeterminism is in an active-path kernel (fused
+  quant_norm / W4A8 GEMM / dense attention) at real shapes; P4 determinism is only
+  covered at M=2048,N=512,K=1024. Next: real-shape run-twice bit-identity tests
+  (fc1 29160x28672x5376) per kernel.

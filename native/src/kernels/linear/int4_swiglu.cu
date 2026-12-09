@@ -248,12 +248,12 @@ __device__ __noinline__ void quantize_and_lora_down_128(const __nv_bfloat16* fc2
       for (int ni = 0; ni < 4; ++ni) {
         const int c0 = wn * 32 + ni * 8 + t4 * 2;
         if (r0 < M) {
-          atomicAdd(fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0, lacc[mi][ni][0]);
-          atomicAdd(fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0 + 1, lacc[mi][ni][1]);
+          atomic_add_lora_fixed(fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0, lacc[mi][ni][0]);
+          atomic_add_lora_fixed(fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0 + 1, lacc[mi][ni][1]);
         }
         if (r1 < M) {
-          atomicAdd(fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0, lacc[mi][ni][2]);
-          atomicAdd(fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0 + 1, lacc[mi][ni][3]);
+          atomic_add_lora_fixed(fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0, lacc[mi][ni][2]);
+          atomic_add_lora_fixed(fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0 + 1, lacc[mi][ni][3]);
         }
       }
     }
@@ -483,16 +483,18 @@ __global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __n
   const std::size_t stride_v4 = std::size_t(rows) * (kRank32 / 4);
   const auto* src = reinterpret_cast<const uint4*>(partials);
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  // Partials are fixed-point integers (kLoraFixedScale): sum exactly, scale once at the end.
+  std::int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
   for (int tg = 0; tg < g_tiles; ++tg) {
     const uint4 raw = l2::ld_stream<l2::Evict::first>(src + std::size_t(tg) * stride_v4 + vidx, pol);
-    s0 += __uint_as_float(raw.x);
-    s1 += __uint_as_float(raw.y);
-    s2 += __uint_as_float(raw.z);
-    s3 += __uint_as_float(raw.w);
+    s0 += static_cast<std::int32_t>(raw.x);
+    s1 += static_cast<std::int32_t>(raw.y);
+    s2 += static_cast<std::int32_t>(raw.z);
+    s3 += static_cast<std::int32_t>(raw.w);
   }
-  const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
-  const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
+  const float inv = 1.0f / kLoraFixedScale;
+  const __nv_bfloat162 b01 = __floats2bfloat162_rn(float(s0) * inv, float(s1) * inv);
+  const __nv_bfloat162 b23 = __floats2bfloat162_rn(float(s2) * inv, float(s3) * inv);
   uint2 out;
   out.x = *reinterpret_cast<const std::uint32_t*>(&b01);
   out.y = *reinterpret_cast<const std::uint32_t*>(&b23);
@@ -500,11 +502,13 @@ __global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __n
 }
 
 __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
+  // Only used for fc2_lora_t_f32, which holds fixed-point partials (kLoraFixedScale).
+  const float inv = 1.0f / kLoraFixedScale;
   const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
   if (i + 1 < n) {
-    *reinterpret_cast<__nv_bfloat162*>(dst + i) = __floats2bfloat162_rn(src[i], src[i + 1]);
+    *reinterpret_cast<__nv_bfloat162*>(dst + i) = __floats2bfloat162_rn(src[i] * inv, src[i + 1] * inv);
   } else if (i < n) {
-    dst[i] = __float2bfloat16_rn(src[i]);
+    dst[i] = __float2bfloat16_rn(src[i] * inv);
   }
 }
 

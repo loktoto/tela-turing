@@ -491,6 +491,16 @@ __device__ __forceinline__ void map_cta_swizzle(int cta_tile_id, int m_tiles, in
   }
 }
 
+// Deterministic LoRA-partials accumulation. Many N-tile blocks add partial X*L^T products into
+// the same fc2_lora_t_f32 rows; float atomicAdd rounds in block-scheduling order, so identical
+// renders diverged run to run. Fixed-point integer adds are exact and order-independent. Scale
+// 2^16 keeps |sum| < 32768 in range (LoRA-branch magnitudes are far below that); the consumers
+// (reduce_lora_t_r32_kernel / cast_f32_to_bf16_kernel) multiply by the inverse scale.
+inline constexpr float kLoraFixedScale = 65536.0f;
+__device__ __forceinline__ void atomic_add_lora_fixed(float* addr, float v) {
+  atomicAdd(reinterpret_cast<unsigned int*>(addr), static_cast<unsigned int>(__float2int_rn(v * kLoraFixedScale)));
+}
+
 __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0, const __nv_bfloat16* sX1,
                                                        const __nv_bfloat16* sL0, const __nv_bfloat16* sL1,
                                                        float* fc2_lora_t_f32, int M, int bm, int tg, int warp,
@@ -530,12 +540,12 @@ __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0,
     for (int ni = 0; ni < 2; ++ni) {
       const int c0 = lwn * 16 + ni * 8 + t4 * 2;
       if (r0 < M) {
-        atomicAdd(part_base + std::size_t(r0) * kR32 + c0, lacc[mi][ni][0]);
-        atomicAdd(part_base + std::size_t(r0) * kR32 + c0 + 1, lacc[mi][ni][1]);
+        atomic_add_lora_fixed(part_base + std::size_t(r0) * kR32 + c0, lacc[mi][ni][0]);
+        atomic_add_lora_fixed(part_base + std::size_t(r0) * kR32 + c0 + 1, lacc[mi][ni][1]);
       }
       if (r1 < M) {
-        atomicAdd(part_base + std::size_t(r1) * kR32 + c0, lacc[mi][ni][2]);
-        atomicAdd(part_base + std::size_t(r1) * kR32 + c0 + 1, lacc[mi][ni][3]);
+        atomic_add_lora_fixed(part_base + std::size_t(r1) * kR32 + c0, lacc[mi][ni][2]);
+        atomic_add_lora_fixed(part_base + std::size_t(r1) * kR32 + c0 + 1, lacc[mi][ni][3]);
       }
     }
   }

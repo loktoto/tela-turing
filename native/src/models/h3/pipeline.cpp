@@ -1108,6 +1108,26 @@ class H3Pipeline final : public engine::Pipeline {
       const double neg_ms = since_ms(neg_t0);
       s.prompt_ms += neg_ms, out.encode_ms += neg_ms;
     }
+    {
+      // sm_75 bisect: stable hash of the conditioning handed to the DiT, so paired renders
+      // can separate text-encoder nondeterminism from DiT nondeterminism.
+      auto fnv = [](const void* p, std::size_t bytes, std::uint64_t seed) {
+        std::uint64_t h = seed;
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        for (std::size_t i = 0; i < bytes; ++i) {
+          h ^= b[i];
+          h *= 1099511628211ull;
+        }
+        return h;
+      };
+      const auto& pr = encoded.encoded.prompt;
+      h3::log("cond_hash",
+              std::format("states={:016x} n={} tags={:016x} l24={:016x} l40={:016x}",
+                          fnv(pr.states.data(), pr.states.size() * sizeof(pr.states[0]), 1469598103934665603ull),
+                          pr.states.size(), fnv(pr.tags.data(), pr.tags.size(), 1469598103934665603ull),
+                          fnv(pr.attn_l24.data(), pr.attn_l24.size() * sizeof(float), 1469598103934665603ull),
+                          fnv(pr.attn_l40.data(), pr.attn_l40.size() * sizeof(float), 1469598103934665603ull)));
+    }
     return cond;
   }
 
