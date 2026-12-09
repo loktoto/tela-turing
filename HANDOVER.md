@@ -521,3 +521,12 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   cross-session render timings (22.7s vs 27.0s @73f) were thermal/clock variance.
   GEMM still 87-96 TOPS, attention 84 TOPS staging-bound; 150s wall needs structural
   tile/staging changes on both, not tuning knobs (grp/shape/prefetch all swept).
+- E11 captures (2 flake events): SVD smem stage contents AND tid0 acc-before-SVD were
+  bit-identical vs baseline while output differed - issue writes exonerated; fault is
+  downstream (ldmatrix reads / MMA core / epilogue, or other warps' mainloop acc which
+  tid0-only dump cannot see). E12 per-thread pre/post acc dump: 288 launches clean
+  (6 sessions) - instrumentation perturbs timing enough to suppress the race, so
+  capture remains elusive; hooks kept (zero cost when stage_hash=nullptr). Sanitizers
+  all clean (@8820 all tools, @29160 racecheck). Decision: ship staging version
+  (fast, +-1ULP nondeterminism, 6-step renders visually clean) and move to structural
+  speed work, or ship direct-global SVD (deterministic plain path, ~50% slower DiT).

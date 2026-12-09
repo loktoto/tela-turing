@@ -1133,6 +1133,15 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int wm = warp >> 2, wn = warp & 3;
+  if (stage_hash) {  // DIAG E12: per-thread acc hash before SVD -> PRE region
+    const unsigned int* ap = reinterpret_cast<const unsigned int*>(acc);
+    unsigned long long h = 1469598103934665603ull;
+    for (int i = 0; i < 128; ++i) {
+      h ^= ap[i];
+      h *= 1099511628211ull;
+    }
+    stage_hash[(1 << 20) + blockIdx.x * 256 + tid] = h;
+  }
   issue_bf16_stage_r32<IsDualSwiGLU>(smem_raw, lora_t, lora_up, M, N, 32, 0, bm, bn, tid);
   cp_async_wait<0>();
   __syncthreads();
@@ -1144,10 +1153,19 @@ __device__ __forceinline__ void add_svd_r32(std::uint8_t* smem_raw, const __nv_b
         h ^= sp[i];
         h *= 1099511628211ull;
       }
-      stage_hash[blockIdx.x * 8 + c] = h;
+      stage_hash[blockIdx.x * 16 + c] = h;
     }
   }
   mma_bf16_stage_r32<IsDualSwiGLU>(smem_raw, wm, wn, lane, acc);
+  if (stage_hash) {  // DIAG E12: per-thread acc hash after SVD -> POST region
+    const unsigned int* ap = reinterpret_cast<const unsigned int*>(acc);
+    unsigned long long h = 1469598103934665603ull;
+    for (int i = 0; i < 128; ++i) {
+      h ^= ap[i];
+      h *= 1099511628211ull;
+    }
+    stage_hash[(1 << 20) + (1 << 24) + blockIdx.x * 256 + tid] = h;
+  }
   __syncthreads();
 }
 
