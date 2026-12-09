@@ -77,6 +77,85 @@ __global__ void __launch_bounds__(kThreads, 2)
       return bn + r < N;
   };
 
+  // sm_75 has no cp.async, so issue_stage() stalls on the global load at the top of every K-tile.
+  // Split the A/B tiles into a load (registers, before the tile's compute) and a store (after it);
+  // the scale copies stay synchronous because they are only a couple of 16-byte loads.
+  uint4 pf_a[4], pf_b[4];
+  auto load_ab = [&](int kt) {
+    const int k_byte_off = kt * 64;
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 2, c = idx & 3;
+      const int g_row = bm + r;
+      const int byte_col = k_byte_off + c * 16;
+      const bool pred = (GroupSize == 128) ? (g_row < M) : ((g_row < M) && (byte_col < k_bytes));
+      const int col_off = (GroupSize == 128) ? byte_col : (pred ? byte_col : 0);
+      pf_a[it] = pred ? *reinterpret_cast<const uint4*>(q_x + std::size_t(min(g_row, M - 1)) * k_bytes + col_off)
+                      : make_uint4(0, 0, 0, 0);
+    }
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 2, c = idx & 3;
+      const int g_row = global_n_row(r);
+      const int byte_col = k_byte_off + c * 16;
+      const bool pred = (GroupSize == 128) ? valid_n_row(r) : (valid_n_row(r) && (byte_col < k_bytes));
+      const int col_off = (GroupSize == 128) ? byte_col : (pred ? byte_col : 0);
+      pf_b[it] = pred ? *reinterpret_cast<const uint4*>(q_w + std::size_t(min(g_row, N - 1)) * k_bytes + col_off)
+                      : make_uint4(0, 0, 0, 0);
+    }
+  };
+  auto store_ab = [&](int st) {
+    StageBuf& buf = sm.main.st[st];
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 2, c = idx & 3;
+      *reinterpret_cast<uint4*>(buf.A + swizzle64_offset(r, c)) = pf_a[it];
+    }
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 2, c = idx & 3;
+      *reinterpret_cast<uint4*>(buf.B + swizzle64_offset(r, c)) = pf_b[it];
+    }
+  };
+  auto issue_scales = [&](int kt, int st) {
+    StageBuf& buf = sm.main.st[st];
+    if constexpr (GroupSize == 128) {
+      if (tid < 16) {
+        const int r = tid * 8;
+        const int m_row = bm + r;
+        const bool pred = (kt < n_groups) && (m_row < M);
+        cp_async_cg_16(&buf.sA[0][r], &s_x[std::size_t(min(kt, n_groups - 1)) * s_x_stride + (pred ? m_row : 0)], pred);
+      } else if (tid < 32) {
+        const int r = (tid - 16) * 8;
+        const int n_row = global_n_row(r);
+        const bool pred = (kt < n_groups) && valid_n_row(r);
+        cp_async_cg_16(&buf.sB[0][r], &w_scale[std::size_t(min(kt, n_groups - 1)) * N + (pred ? n_row : 0)], pred);
+      }
+    } else {
+      const int g0 = kt * 2;
+      if (tid < 32) {
+        const int gs = tid >> 4;
+        const int r = (tid & 15) * 8;
+        const int g = g0 + gs;
+        const int m_row = bm + r;
+        const bool pred = (g < n_groups) && (m_row < M);
+        cp_async_cg_16(&buf.sA[gs][r], &s_x[std::size_t(min(g, n_groups - 1)) * s_x_stride + (pred ? m_row : 0)], pred);
+      } else if (tid < 64) {
+        const int idx = tid - 32;
+        const int gs = idx >> 4;
+        const int r = (idx & 15) * 8;
+        const int g = g0 + gs;
+        const int n_row = global_n_row(r);
+        const bool pred = (g < n_groups) && valid_n_row(r);
+        cp_async_cg_16(&buf.sB[gs][r], &w_scale[std::size_t(min(g, n_groups - 1)) * N + (pred ? n_row : 0)], pred);
+      }
+    }
+  };
+
   auto issue_stage = [&](int kt, int st) {
     const int k_byte_off = kt * 64;
     StageBuf& buf = sm.main.st[st];
@@ -152,7 +231,11 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll 1
   for (int kt = 0; kt < num_k_tiles; ++kt) {
     const int st = kt & 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    if (kt + 1 < num_k_tiles) load_ab(kt + 1);
+#else
     if (kt + 1 < num_k_tiles) issue_stage(kt + 1, st ^ 1);
+#endif
 
     const StageBuf& buf = sm.main.st[st];
 
@@ -251,6 +334,14 @@ __global__ void __launch_bounds__(kThreads, 2)
       }
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // The tile's compute is done, so the prefetched global loads have had the whole tile to
+    // land; publish them now. The __syncthreads() below makes them visible.
+    if (kt + 1 < num_k_tiles) {
+      store_ab(st ^ 1);
+      issue_scales(kt + 1, st ^ 1);
+    }
+#endif
     if (kt + 1 < num_k_tiles) cp_async_wait<0>();
     __syncthreads();
   }

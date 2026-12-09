@@ -1,5 +1,81 @@
 # Handover — tela on RTX 2080 Ti (sm_75)
 
+## Current workflow, 9 December 2026
+
+Use `D:\Tela\Render-480p.cmd` for normal motion. It runs the local six-step
+Pika Flex Ref2VA preset, generates 243 frames at 864×480, then keeps the first
+240 at 24 fps. The result is silent and exactly ten seconds long. See
+`D:\Tela\CLEAN-480P.md` for commands. The user's target is now **100 seconds
+end to end with normal motion and preserved quality**. Exclude slowed or
+interpolated clips from this target. The optional `--fast` and `--smooth`
+modes stretch a 73-frame take and are only previews.
+
+The old assessment of `ppg_120.png` below was wrong. The face, shoulders and
+cup show obvious double images. The old log shows four steps with no adapter.
+The new workflow uses the matching Pika adapter, its six-step LCM schedule,
+dense attention and a new prompt for the requested first-person kiss. Since
+multiple inputs changed, the results do not isolate the cause of the old haze.
+Keep the original coffee prompt in `outputs/pov-prompt.txt` separate from the
+new scene in `presets/pov-kiss.txt`.
+
+### Engine changes
+
+- Check the device's opt-in shared memory limit in `int4_quant.cu`. Branch LoRA
+  requests normalized outputs, which previously forced an oversized kernel.
+  The existing smaller kernel handles both residual modes.
+- In `branch.cu`, use tiled Turing MMA for aligned wide LoRA products. Skip
+  all-zero weight fragments only for finite activations. The original adapter
+  is retained, and the Turing preset uses a separately scaled copy.
+- In `mma_emul.cuh`, share the shuffled operands across four sums in the
+  scalar fallback. The previous and new implementations matched bit for bit
+  on 8,388,608 mixed-exponent test results.
+- In `arena.cpp`, finish zeroing a new allocation before handing it to
+  nonblocking upload streams. Under GPU load the old LoRA test failed five
+  times while the synchronized version passed five times. This does not
+  establish that every historical nonfinite-latent failure is fixed.
+- The updated EXE and both DLLs are installed in `bin`. The previous versions
+  are in `_src/before-pika`. Studio settings were left alone.
+
+### Verification
+
+The eight checks from `sm75_poc/property_tests.cu`, normalized-output parity
+with and without residuals, and the expanded rank-384 LoRA test passed.
+The old binary reproduced the shared-memory launch failure. Performance lint
+passed. The repository-wide strict style scan still flags comments and
+duplicate code. Testing was on the local Turing build only.
+
+Use `_src/check_clip.py` to compare decoded frames. A passing arithmetic test
+alone does not prove repeatable end-to-end renders. The 73-frame six-step
+preview runs differed at the pixel level. Use the full-length native runs for
+the user's speed target. GPU activity samples from CUPTI are in
+`_src/native-profile.tsv`. Summarize with `_src/sm75_poc/summarize_times.py`.
+The last partial buffer may be missing. Use the external wall timer for totals.
+
+### Native 10-second result
+
+| Run | Wall time | DiT time | File in outputs |
+| --- | ---: | ---: | --- |
+| Six-step reference | 376.40 s | 340.31 s | `POV-480p-native.mp4` |
+| Paired shuffles, synchronized arena initialization and zero-weight skipping | 304.43 s | 260.72 s | `POV-480p-clean.mp4` |
+
+Both used the kiss prompt, seed 1, the same scaled Pika adapter, six knots
+intervals, W4A8, dense attention, INT4 video decoding and the same encoding
+settings. Each delivered 240 distinct frames. The newer run included CUPTI
+profiling and a slower model load. Wall time fell 19.1% in these single runs.
+The 100-second target remains open.
+
+All 240 decoded frame hashes differed. SSIM was 0.7833 and PSNR 24.13 dB.
+The head angle and facial expression vary between takes. These scores measure
+pixel agreement and cannot establish equal perceptual quality. The sampled
+frames look clear in both versions. Keep both for visual review.
+
+The newer profile recorded 92.84 summed GPU seconds in W4A8 matrix products,
+85.81 in dense attention and 71.74 in branch kernels. Eliminating the entire
+branch cost alone would still miss the target. Further work should measure
+the first two groups on full native clips and preserve the six-step baseline.
+
+## Historical notes before the Pika fix
+
 Written 2026-12-09. Everything below is measured on this machine unless marked otherwise.
 
 ## 1. Goal and current status
@@ -136,3 +212,25 @@ runtime are present under `D:\AI\ninfer-strata-test\.cuda`.
 (`dit_latent ... video_nonfinite=<every element>`), which the blank guard catches and the retry
 recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not fix it.
 `compute-sanitizer` is not installed, so the out-of-bounds access has not been located.
+
+## Update: LoRA branch scaled-FP16 + register prefetch (measured)
+
+- `lora_down_multi_kernel` and `lora_up_epilogue_kernel` now register-prefetch the next
+  K-tile on sm_75 (the synchronous `cp.async` fallback stalled before every tile's compute)
+  and convert each stage to FP16 with per-operand power-of-two rescaling
+  (`stage_half_scaled` in `native/src/lora/branch.cu`). A few tiny exponents in a stage used
+  to force the scalar shuffle fallback for the whole tile; rescaling by 2^p per operand and
+  folding 2^(px+pw) back into the accumulator is exact (power-of-two scaling of FP32 values).
+  Verified by `sm75_poc/test_branch_gemm.cu` against a double-precision CPU reference
+  (max err / sum|terms| <= 2.3e-3 across modes including tiny/huge exponents).
+- Microbenchmark (`sm75_poc/bench_branch.cu`, real Pika shapes): 96.7 s -> 26.1 s extrapolated
+  for 50 blocks x 6 steps. Full native render: DiT 260.72 s -> 236.17 s, wall 304.43 s ->
+  279.05 s (`outputs/POV-480p-clean2*`). Frame 120 inspected: clean, no ghosting.
+- Raw MMA peaks measured on this card (`sm75_poc/bench_peak.cu`): INT8 160.6 TOPS,
+  INT4 323.3 TOPS, FP16 39.8 TFLOPS (dependent-chain microbenchmark).
+  Six-step native work is ~14.4 PFLOP, so even at the measured INT8 peak the DiT alone
+  needs ~87 s; a 100 s end-to-end target is below the hardware floor for this workflow.
+- `int4_quant.cu` now compiles at ptxas -O2 (was -O1): fused quant kernels 3.43 s -> 3.25 s
+  on the 73-frame profile; build succeeds.
+- Scale preloading in the w4a8 GEMM rescale was tried and reverted (69.9 s vs 58.8 s
+  extrapolated in `bench_dit.cu`): register pressure made it slower.

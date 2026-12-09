@@ -14,6 +14,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -194,6 +195,166 @@ __global__ void __launch_bounds__(256)
   dst = __float2bfloat16_rn(val);
 }
 
+// A whole stage may share FP16 operands only when every fragment would take the exact MMA path.
+template <std::size_t X, std::size_t W>
+__device__ __forceinline__ bool stage_half(std::uint8_t (&x)[X], std::uint8_t (&w)[W]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+  constexpr int stride = 256 * sizeof(uint4);
+  static_assert(X % stride == 0 && W % stride == 0);
+  using mma_emul::bf16x2_exact_in_fp16;
+  using mma_emul::bf16x2_to_half2;
+  auto word = [&](int i) -> uint4& {
+    auto* p = i < X / stride ? x + i * stride : w + (i - X / stride) * stride;
+    return reinterpret_cast<uint4*>(p)[threadIdx.x];
+  };
+  uint4 v[(X + W) / stride];
+  bool exact = true;
+#pragma unroll
+  for (int i = 0; i < (X + W) / stride; ++i) {
+    v[i] = word(i);
+    exact &= bf16x2_exact_in_fp16(v[i].x) & bf16x2_exact_in_fp16(v[i].y) &
+             bf16x2_exact_in_fp16(v[i].z) & bf16x2_exact_in_fp16(v[i].w);
+  }
+  if (!__syncthreads_and(exact)) return false;
+#pragma unroll
+  for (int i = 0; i < (X + W) / stride; ++i)
+    word(i) = make_uint4(bf16x2_to_half2(v[i].x), bf16x2_to_half2(v[i].y),
+                         bf16x2_to_half2(v[i].z), bf16x2_to_half2(v[i].w));
+  __syncthreads();
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Convert a whole stage to FP16 operands, rescaling each operand by a power of two first so
+// that every exponent lands in the range FP16 represents exactly. A BF16 value is exact in FP16
+// when it is zero or its biased exponent is in [110, 142]; a few tiny values in a stage used to
+// force the scalar fallback for the entire tile. Scaling X by 2^px and W by 2^pw multiplies
+// every product by 2^(px+pw), which the caller folds back into the accumulator with another
+// exact power of two. Returns false (leaving the stage untouched) when an operand is non-finite
+// or its exponent range is wider than FP16's exact range.
+__device__ __forceinline__ float pow2_scale(int e) {
+  return __uint_as_float(std::uint32_t(e + 127) << 23);
+}
+template <std::size_t X, std::size_t W>
+__device__ __forceinline__ bool stage_half_scaled(std::uint8_t (&x)[X], std::uint8_t (&w)[W], int& scale_out,
+                                                   std::uint8_t* scratch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+  constexpr int stride = 256 * sizeof(uint4);
+  static_assert(X % stride == 0 && W % stride == 0);
+  using mma_emul::bf16x2_to_half2;
+  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  auto word = [&](int i) -> uint4& {
+    auto* p = i < int(X / stride) ? x + i * stride : w + (i - int(X / stride)) * stride;
+    return reinterpret_cast<uint4*>(p)[tid];
+  };
+  uint4 v[(X + W) / stride];
+  int mnx = 255, mxx = 0, mna = 255, mxa = 0;
+  bool bad = false;
+#pragma unroll
+  for (int i = 0; i < int((X + W) / stride); ++i) {
+    v[i] = word(i);
+    const std::uint32_t words[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const std::uint32_t hv = (words[j] >> (16 * h)) & 0xffffu;
+        const int ex = int((hv >> 7) & 0xffu);
+        if (ex == 255 || (ex == 0 && (hv & 0x7fu) != 0)) bad = true;
+        if (ex == 0 || ex == 255) continue;
+        if (i < int(X / stride)) {
+          mnx = min(mnx, ex);
+          mxx = max(mxx, ex);
+        } else {
+          mna = min(mna, ex);
+          mxa = max(mxa, ex);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    mnx = min(mnx, __shfl_xor_sync(0xffffffffu, mnx, o));
+    mxx = max(mxx, __shfl_xor_sync(0xffffffffu, mxx, o));
+    mna = min(mna, __shfl_xor_sync(0xffffffffu, mna, o));
+    mxa = max(mxa, __shfl_xor_sync(0xffffffffu, mxa, o));
+    bad |= __shfl_xor_sync(0xffffffffu, bad ? 1 : 0, o) != 0;
+  }
+  // The caller's next stage buffer is free scratch on sm_75 (the prefetched registers are only
+  // stored after this tile's compute), and the down kernel already uses the full 48 KiB of static
+  // shared memory, so the reduction cannot have its own arrays.
+  int* red = reinterpret_cast<int*>(scratch);
+  int* red_bad = red + 32;
+  int* chosen = red_bad + 8;
+  if (lane == 0) {
+    red[warp] = mnx;
+    red[8 + warp] = mxx;
+    red[16 + warp] = mna;
+    red[24 + warp] = mxa;
+    red_bad[warp] = bad ? 1 : 0;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int gmnx = 255, gmxx = 0, gmna = 255, gmxa = 0, gbad = 0;
+    for (int i = 0; i < 8; ++i) {
+      gmnx = min(gmnx, red[i]);
+      gmxx = max(gmxx, red[8 + i]);
+      gmna = min(gmna, red[16 + i]);
+      gmxa = max(gmxa, red[24 + i]);
+      gbad |= red_bad[i];
+    }
+    auto pick = [](int mn, int mx, int& p) {
+      if (mx - mn > 32) return false;
+      p = mn < 110 ? 110 - mn : (mx > 142 ? 142 - mx : 0);
+      return mn != 255;
+    };
+    int px = 0, pw = 0;
+    const bool okx = gmxx == 0 || pick(gmnx, gmxx, px);
+    const bool okw = gmxa == 0 || pick(gmna, gmxa, pw);
+    chosen[0] = (okx && okw && !gbad) ? px : 0;
+    chosen[1] = (okx && okw && !gbad) ? pw : 0;
+    chosen[2] = (okx && okw && !gbad) ? 1 : 0;
+  }
+  __syncthreads();
+  if (!chosen[2]) return false;
+  const int px = chosen[0], pw = chosen[1];
+  auto shift_pair = [](std::uint32_t pair, int p) -> std::uint32_t {
+    std::uint32_t lo = pair & 0xffffu, hi = pair >> 16;
+    const std::int32_t d = std::int32_t(p) << 7;
+    if ((lo & 0x7fffu) != 0) lo = std::uint32_t(std::int32_t(lo) + d) & 0xffffu;
+    if ((hi & 0x7fffu) != 0) hi = std::uint32_t(std::int32_t(hi) + d) & 0xffffu;
+    return lo | (hi << 16);
+  };
+#pragma unroll
+  for (int i = 0; i < int((X + W) / stride); ++i) {
+    const int p = i < int(X / stride) ? px : pw;
+    word(i) = make_uint4(bf16x2_to_half2(shift_pair(v[i].x, p)), bf16x2_to_half2(shift_pair(v[i].y, p)),
+                         bf16x2_to_half2(shift_pair(v[i].z, p)), bf16x2_to_half2(shift_pair(v[i].w, p)));
+  }
+  __syncthreads();
+  scale_out = px + pw;
+  return true;
+#else
+  (void)x;
+  (void)w;
+  (void)scale_out;
+  return false;
+#endif
+}
+
+template <bool Half>
+__device__ __forceinline__ void product(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                        unsigned b0, unsigned b1) {
+  if constexpr (Half) {
+    const unsigned a[4] = {a0, a1, a2, a3};
+    mma_emul::mma_f16_m16n8k16<false>(d, a, b0, b1);
+  } else {
+    linear::int4::detail::mma_bf16_m16n8k16(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
+  }
+}
+
 struct DownArgs {
   const __nv_bfloat16* x;
   const __nv_bfloat16* a[kMaxBatchedFactors];
@@ -206,14 +367,16 @@ struct DownArgs {
   int K;
   int R_tot;
   bool packed_mid;
+  float beta;
 };
 
-template <bool IsSwiGLU, int MaxN>
+template <bool IsSwiGLU, int MaxN, bool Wide = false>
 __global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
     lora_down_multi_kernel(DownArgs args) {
   using namespace linear::int4::detail;
   constexpr int kBM = 64, kBK = 64, kNPerWarp = MaxN / 2, kN8 = kNPerWarp / 8;
   const int bm = int(blockIdx.x) * kBM;
+  const int col_base = Wide ? int(blockIdx.y) * MaxN : 0;
   if (bm >= args.M) return;
 
   const int tid = int(threadIdx.x);
@@ -271,8 +434,10 @@ __global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
       const int gc = k0 + c * 8;
       const __nv_bfloat16* ap = nullptr;
       int lr = 0;
-      if (r < args.R_tot && gc < args.K) {
-        if (args.count <= 1 || r < args.r_off[1]) {
+      if (col_base + r < args.R_tot && gc < args.K) {
+        if constexpr (Wide) {
+          ap = args.a[0]; lr = col_base + r;
+        } else if (args.count <= 1 || r < args.r_off[1]) {
           ap = args.a[0]; lr = r;
         } else if (args.count <= 2 || r < args.r_off[2]) {
           ap = args.a[1]; lr = r - args.r_off[1];
@@ -289,9 +454,87 @@ __global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
     }
   };
 
+  // sm_75 has no cp.async, so loading the next stage at the top of the loop stalls every thread
+  // before the current tile's compute. Load the next stage into registers there and store it to
+  // shared memory after the compute instead.
+  uint4 pf_x[2];
+  uint4 pf_a[(MaxN * 8) / 256];
+  auto load_x_regs = [&](int kt) {
+    const int k0 = kt * kBK;
+    if constexpr (!IsSwiGLU) {
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 256, r = idx >> 3, c = idx & 7;
+        const int gr = bm + r, gc = k0 + c * 8;
+        pf_x[it] = (gr < args.M && gc < args.K)
+                       ? *reinterpret_cast<const uint4*>(args.x + std::size_t(gr) * args.K + gc)
+                       : make_uint4(0, 0, 0, 0);
+      }
+    } else {
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 256, r = idx >> 3, c = idx & 7;
+        const int gr = bm + r, gc = k0 + c * 8;
+        uint4 vo = make_uint4(0, 0, 0, 0);
+        if (gr < args.M && gc < args.K) {
+          const std::size_t base = std::size_t(gr) * (std::size_t(args.K) * 2) + gc;
+          float gv[8], uv[8];
+          linear::unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(args.x + base, pf), gv);
+          linear::unpack_bf16(l2::ld_stream_256b<l2::Evict::first>(args.x + base + args.K, pf), uv);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) gv[j] = __fdividef(gv[j], 1.f + __expf(-gv[j])) * uv[j];
+          vo = detail::pack8_bf16(gv);
+        }
+        pf_x[it] = vo;
+      }
+    }
+  };
+  auto store_x_stage = [&](int st) {
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = tid + it * 256, r = idx >> 3, c = idx & 7;
+      *reinterpret_cast<uint4*>(sX[st] + swizzle128_offset(r, c)) = pf_x[it];
+    }
+  };
+  auto load_a_regs = [&](int kt) {
+    const int k0 = kt * kBK;
+    constexpr int kIters = (MaxN * 8) / 256;
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+      const int idx = tid + it * 256, r = idx >> 3, c = idx & 7;
+      const int gc = k0 + c * 8;
+      const __nv_bfloat16* ap = nullptr;
+      int lr = 0;
+      if (col_base + r < args.R_tot && gc < args.K) {
+        if constexpr (Wide) {
+          ap = args.a[0]; lr = col_base + r;
+        } else if (args.count <= 1 || r < args.r_off[1]) {
+          ap = args.a[0]; lr = r;
+        } else if (args.count <= 2 || r < args.r_off[2]) {
+          ap = args.a[1]; lr = r - args.r_off[1];
+        } else if (args.count <= 3 || r < args.r_off[3]) {
+          ap = args.a[2]; lr = r - args.r_off[2];
+        } else {
+          ap = args.a[3]; lr = r - args.r_off[3];
+        }
+      }
+      pf_a[it] = ap ? *reinterpret_cast<const uint4*>(ap + std::size_t(lr) * args.K + gc) : make_uint4(0, 0, 0, 0);
+    }
+  };
+  auto store_a_stage = [&](int st) {
+    constexpr int kIters = (MaxN * 8) / 256;
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+      const int idx = tid + it * 256, r = idx >> 3, c = idx & 7;
+      *reinterpret_cast<uint4*>(sA[st] + swizzle128_offset(r, c)) = pf_a[it];
+    }
+  };
+
   float acc[kN8][4];
 #pragma unroll
   for (int ni = 0; ni < kN8; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.f;
+  int acc_scale = 0;
+  bool acc_scaled = false;
 
   if (num_k > 0) {
     load_x_stage(0, 0);
@@ -304,26 +547,83 @@ __global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
   for (int kt = 0; kt < num_k; ++kt) {
     const int st = kt & 1;
     if (kt + 1 < num_k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      load_x_regs(kt + 1);
+      load_a_regs(kt + 1);
+#else
       load_x_stage(kt + 1, st ^ 1);
       load_a_stage(kt + 1, st ^ 1);
+#endif
       cp_async_commit();
     }
+    auto accumulate = [&]<bool Half>() {
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       std::uint32_t a0, a1, a2, a3;
       ldmatrix_x4(a0, a1, a2, a3, sX[st] + swizzle128_offset(wm * 16 + (lane & 15), ks * 2 + (lane >> 4)));
+      bool finite = Half;
+      if constexpr (Wide && !Half) {
+        auto both_finite = [](std::uint32_t x) {
+          return (x & 0x7f80u) != 0x7f80u && (x & 0x7f800000u) != 0x7f800000u;
+        };
+        finite = __all_sync(0xffffffffu, both_finite(a0) && both_finite(a1) && both_finite(a2) && both_finite(a3));
+      }
 #pragma unroll
       for (int ni2 = 0; ni2 < kN8 / 2; ++ni2) {
         const int br = wn * kNPerWarp + ni2 * 16 + (lane & 7) + ((lane & 16) >> 1);
         std::uint32_t b00, b10, b01, b11;
         ldmatrix_x4(b00, b10, b01, b11, sA[st] + swizzle128_offset(br, ks * 2 + ((lane >> 3) & 1)));
+        if constexpr (Wide) {
+          // Fused QKV adapters often have block-diagonal up factors. Preserve NaN propagation for nonfinite inputs.
+          if (finite && !__any_sync(0xffffffffu, (b00 | b10 | b01 | b11) & 0x7fff7fffu)) continue;
+        }
         const int n0 = ni2 * 2, n1 = n0 + 1;
-        mma_bf16_m16n8k16(acc[n0][0], acc[n0][1], acc[n0][2], acc[n0][3], a0, a1, a2, a3, b00, b10);
-        mma_bf16_m16n8k16(acc[n1][0], acc[n1][1], acc[n1][2], acc[n1][3], a0, a1, a2, a3, b01, b11);
+        product<Half>(acc[n0], a0, a1, a2, a3, b00, b10);
+        product<Half>(acc[n1], a0, a1, a2, a3, b01, b11);
       }
     }
+    };
+    int tile_scale = 0;
+    if (stage_half_scaled(sX[st], sA[st], tile_scale, sA[st ^ 1])) {
+      // The accumulator holds true values * 2^acc_scale; bring it into this tile's scale first.
+      if (!acc_scaled) {
+        acc_scale = tile_scale;
+        acc_scaled = true;
+      } else if (tile_scale != acc_scale) {
+        const float f = pow2_scale(tile_scale - acc_scale);
+#pragma unroll
+        for (int ni = 0; ni < kN8; ++ni)
+          for (int c = 0; c < 4; ++c) acc[ni][c] *= f;
+        acc_scale = tile_scale;
+      }
+      accumulate.template operator()<true>();
+    } else {
+      if (acc_scaled) {
+        const float f = pow2_scale(-acc_scale);
+#pragma unroll
+        for (int ni = 0; ni < kN8; ++ni)
+          for (int c = 0; c < 4; ++c) acc[ni][c] *= f;
+        acc_scale = 0;
+        acc_scaled = false;
+      }
+      accumulate.template operator()<false>();
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // The compute for this tile is done, so the prefetched loads have had the whole tile to land.
+    if (kt + 1 < num_k) {
+      store_x_stage(st ^ 1);
+      store_a_stage(st ^ 1);
+    }
+#endif
     if (kt + 1 < num_k) cp_async_wait<0>();
     __syncthreads();
+  }
+
+  if (acc_scaled) {
+    const float f = pow2_scale(-acc_scale);
+#pragma unroll
+    for (int ni = 0; ni < kN8; ++ni)
+      for (int c = 0; c < 4; ++c) acc[ni][c] *= f;
   }
 
   kernels::pdl_launch_dependents();
@@ -331,8 +631,24 @@ __global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
   const int r0 = bm + wm * 16 + gid, r1 = r0 + 8;
 #pragma unroll
   for (int ni = 0; ni < kN8; ++ni) {
-    const int c = wn * kNPerWarp + ni * 8 + t4 * 2;
+    const int c = col_base + wn * kNPerWarp + ni * 8 + t4 * 2;
     if (c >= args.R_tot) continue;
+    if constexpr (Wide) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int row = r0 + i * 8;
+        if (row >= args.M) continue;
+        auto* dst = reinterpret_cast<__nv_bfloat162*>(args.dst[0] + std::size_t(row) * args.rank[0] + c);
+        float x = args.scale[0] * acc[ni][2 * i], y = args.scale[0] * acc[ni][2 * i + 1];
+        if (args.beta != 0.f) {
+          const float2 prev = __bfloat1622float2(*dst);
+          x += args.beta * prev.x;
+          y += args.beta * prev.y;
+        }
+        *dst = __floats2bfloat162_rn(x, y);
+      }
+      continue;
+    }
     float sc = args.scale[0];
     __nv_bfloat16* dst = args.dst[0];
     int ld = args.packed_mid ? args.R_tot : args.rank[0];
@@ -401,6 +717,8 @@ __global__ void __launch_bounds__(256, 2)
   for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
     for (int ni = 0; ni < 8; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
+  int acc_scale = 0;
+  bool acc_scaled = false;
 
   kernels::pdl_wait();
 
@@ -439,6 +757,40 @@ __global__ void __launch_bounds__(256, 2)
       cp_async_commit();
     };
 
+    // sm_75 register prefetch for the next rank tile (see lora_down_multi_kernel).
+    uint4 pf_mid[2], pf_up[2];
+    auto load_rk_regs = [&](int kt) {
+      const int rk = kt * kBK;
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 256, r = idx >> 2, c = idx & 3;
+        const int gr = bm + r, gc = rk + c * 8;
+        pf_mid[it] = (gr < args.M && gc < f_rank)
+                         ? *reinterpret_cast<const uint4*>(args.mid + std::size_t(gr) * args.R_tot + f_off + gc)
+                         : make_uint4(0, 0, 0, 0);
+      }
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 256, r = idx >> 2, c = idx & 3;
+        const int gr = bn + r, gc = rk + c * 8;
+        pf_up[it] = (gr < args.N && gc < f_rank)
+                        ? *reinterpret_cast<const uint4*>(b_ptr + std::size_t(gr) * f_rank + gc)
+                        : make_uint4(0, 0, 0, 0);
+      }
+    };
+    auto store_rk_stage = [&](int st) {
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 256, r = idx >> 2, c = idx & 3;
+        *reinterpret_cast<uint4*>(smem.main.mid[st] + swizzle64_offset(r, c)) = pf_mid[it];
+      }
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 256, r = idx >> 2, c = idx & 3;
+        *reinterpret_cast<uint4*>(smem.main.up[st] + swizzle64_offset(r, c)) = pf_up[it];
+      }
+    };
+
     if (num_rk > 0) {
       issue_rk(0, 0);
       cp_async_wait<0>();
@@ -448,7 +800,12 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll 1
     for (int kt = 0; kt < num_rk; ++kt) {
       const int st = kt & 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      if (kt + 1 < num_rk) load_rk_regs(kt + 1);
+#else
       if (kt + 1 < num_rk) issue_rk(kt + 1, st ^ 1);
+#endif
+      auto accumulate = [&]<bool Half>() {
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
         std::uint32_t a0[2], a1[2], a2[2], a3[2];
@@ -465,16 +822,55 @@ __global__ void __launch_bounds__(256, 2)
           const int n0 = ni2 * 2, n1 = n0 + 1;
 #pragma unroll
           for (int mi = 0; mi < 2; ++mi) {
-            mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
-                              a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
-            mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
-                              a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
+            product<Half>(acc[mi][n0], a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
+            product<Half>(acc[mi][n1], a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
           }
         }
       }
+      };
+      int tile_scale = 0;
+      if (stage_half_scaled(smem.main.mid[st], smem.main.up[st], tile_scale, smem.main.up[st ^ 1])) {
+        if (!acc_scaled) {
+          acc_scale = tile_scale;
+          acc_scaled = true;
+        } else if (tile_scale != acc_scale) {
+          const float f = pow2_scale(tile_scale - acc_scale);
+#pragma unroll
+          for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 8; ++ni)
+              for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= f;
+          acc_scale = tile_scale;
+        }
+        accumulate.template operator()<true>();
+      } else {
+        if (acc_scaled) {
+          const float f = pow2_scale(-acc_scale);
+#pragma unroll
+          for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 8; ++ni)
+              for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= f;
+          acc_scale = 0;
+          acc_scaled = false;
+        }
+        accumulate.template operator()<false>();
+      }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+      if (kt + 1 < num_rk) store_rk_stage(st ^ 1);
+#endif
       if (kt + 1 < num_rk) cp_async_wait<0>();
       __syncthreads();
     }
+  }
+
+  if (acc_scaled) {
+    const float f = pow2_scale(-acc_scale);
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni)
+        for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= f;
   }
 
   const bool vec_aligned = (((args.row_offset | args.ldy) & 7) == 0);
@@ -823,6 +1219,23 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
       .ldx = ldx, .ldy = ldy, .alpha = alpha, .beta = beta,
       .min_align = aligned16 ? 16u : 2u, .workspace = ws, .workspace_bytes = ws_bytes,
   };
+  constexpr int tile = 128;
+  if (kernels::device_cc() == 75 && aligned16 && ldx == k && ldy <= INT_MAX && n % 2 == 0 && div_up(n, tile) <= 65535 &&
+      reinterpret_cast<std::uintptr_t>(x) % 16 == 0 && reinterpret_cast<std::uintptr_t>(w) % 16 == 0) {
+    DownArgs args{};
+    args.x = x;
+    args.a[0] = w;
+    args.dst[0] = y;
+    args.rank[0] = int(ldy);
+    args.scale[0] = alpha;
+    args.beta = beta;
+    args.M = m;
+    args.K = k;
+    args.R_tot = n;
+    lora_down_multi_kernel<false, tile, true><<<dim3(div_up(m, 64), div_up(n, tile)), 256, 0, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   if (linear::try_dense_gemm(g, stream)) return;
   perf::state().note("lora_scalar_gemm", "cublasLt heuristic missed; scalar small_gemm_bf16_kernel");
   small_gemm_bf16_kernel<<<blocks_for(std::size_t(m) * n, 256), 256, 0, stream>>>(x, w, y, m, n, k, ldx, ldy, alpha, beta);

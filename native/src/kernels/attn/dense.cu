@@ -13,84 +13,6 @@
 #include <type_traits>
 
 namespace h3::attn {
-#ifdef H3_TURING_NAIVE_LEGACY_ATTN
-// ---------------------------------------------------------------------------
-// Turing (sm_75) scalar attention fallback.
-// No tensor cores / bf16 mma / cp.async. Reads bf16 Q/K/V directly.
-// Mirrors the optimized kernel's contract: out[e*(heads*128)+h*128+d], with
-// e = order[h*rows + r], and keys = token rows [0, rows).
-// ---------------------------------------------------------------------------
-namespace {
-
-constexpr int k_hd = 128;
-constexpr float k_scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
-constexpr int k_naive_warps = 4;
-
-__global__ void __launch_bounds__(k_naive_warps * 32)
-attend_dense_naive(const Source src, const std::int32_t* order, int rows, int heads, __nv_bfloat16* out) {
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int r = blockIdx.x * k_naive_warps + warp;
-  const int h = blockIdx.y;
-  if (r >= rows) return;
-  const int e = order ? order[std::size_t(h) * rows + r] : r;
-  if (e < 0 || e >= src.queries) return;
-
-  float q[4];
-  load_head_row(src.q, src.q_norm, src, e, h, lane, q);
-
-  float m = -INFINITY, l = 0.f;
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
-  for (int k = 0; k < rows; ++k) {
-    float kk[4];
-    load_head_row(src.k, src.k_norm, src, k, h, lane, kk);
-    float dot = q[0] * kk[0] + q[1] * kk[1] + q[2] * kk[2] + q[3] * kk[3];
-#pragma unroll
-    for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-    const float s = dot * k_scale_log2;
-    const float m_new = fmaxf(m, s);
-    const float alpha = exp2f(m - m_new);
-    const float p = exp2f(s - m_new);
-    m = m_new;
-    l = l * alpha + p;
-    float v[4];
-    unpack_bf16x4(l2::load_u32x2_cs(src.v + std::size_t(k) * src.row_stride + h * src.head_stride + 4 * lane), v);
-    acc[0] = acc[0] * alpha + p * v[0];
-    acc[1] = acc[1] * alpha + p * v[1];
-    acc[2] = acc[2] * alpha + p * v[2];
-    acc[3] = acc[3] * alpha + p * v[3];
-  }
-  const float inv = 1.f / l;
-  __nv_bfloat16* dst = out + std::size_t(e) * (heads * k_hd) + h * k_hd + 4 * lane;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) dst[i] = __float2bfloat16(acc[i] * inv);
-}
-
-}  // namespace
-
-Shape pick_shape(Path, const Device&) { return Shape{1, 1}; }
-
-#if !defined(H3_HAVE_SM120_ARCH)
-Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
-void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t) {
-  throw std::runtime_error("mma_fp4 requires a Blackwell sm_120/sm_121 build");
-}
-void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
-                        __nv_bfloat16*, cudaStream_t) {
-  throw std::runtime_error("mma_fp4 requires a Blackwell sm_120/sm_121 build");
-}
-void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
-  throw std::runtime_error("mma_fp4 requires a Blackwell sm_120/sm_121 build");
-}
-#endif
-
-void run_dense(Path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands&,
-               Shape, __nv_bfloat16* out, cudaStream_t stream) {
-  const dim3 grid((rows + k_naive_warps - 1) / k_naive_warps, heads);
-  attend_dense_naive<<<grid, k_naive_warps * 32, 0, stream>>>(src, order, rows, heads, out);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-#else
 namespace {
 
 constexpr int k_bytes = tile * head_dim;
@@ -577,8 +499,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   };
 
   // sm_75 has no cp.async, so issue() would stall on the global load exactly where it is called.
-  // Split it into a load into registers (issued before the tile's compute) and a store into shared
-  // memory (issued after it), so the LDG latency is covered by the tile.
+  // Load the next stage into registers there and store it to shared memory after the tile's
+  // compute instead (same treatment as the w4a8 GEMM mainloop).
   uint4 pf_k[2], pf_v[2], pf_s, pf_p;
   auto st16 = [](std::uint32_t dst, const uint4& v) {
     asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
@@ -703,21 +625,13 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       cp_wait<stages - 2>();
       __syncthreads();
       const int nxt = next;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
       const bool has_next = (j + stages - 1 < p.tiles);
       if (has_next) load_next();
-#else
-      if (j + stages - 1 < p.tiles) issue(nxt);
-#endif
       cp_commit();
       next = next + 1 == stages ? 0 : next + 1;
       const uint32_t kt = base + slot * S::stage;
       const unsigned char* scales = smem + S::scales + slot * S::per_stage;
       slot = slot + 1 == stages ? 0 : slot + 1;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-      // The tile's compute is done; the prefetched tile can go to shared memory now.
-      // The next iteration's __syncthreads() publishes it.
-#endif
       const float2* ks = reinterpret_cast<const float2*>(scales);
       const float* vp = reinterpret_cast<const float*>(scales + tile * 8);
       if constexpr (std::is_same_v<Pv, PvF16>) {
@@ -739,11 +653,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
         reduce_top(top, qs);
         if (!__any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + p.pv_tau) ||
                                      ((live_q & 2u) && top[1] > m[1] + p.pv_tau))) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-          // Nothing to compute on this tile, so there is no work to hide the prefetch behind;
-          // publish the next stage before leaving the iteration.
           if (has_next) store_next(nxt);
-#endif
           continue;
         }
         float ref[2], alpha[2];
@@ -765,15 +675,13 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
           PvInt8::pv_accum_lean(t, qs, ref, kt + k_bytes, vp, lane, alpha, l, o);
         }
       }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-      // The tile's compute is done, so the prefetched global loads have had the whole tile to
-      // land; publish them now. The next iteration's __syncthreads() makes them visible.
       if (has_next) store_next(nxt);
-#endif
     }
     cp_wait<0>();
     h3::kernels::pdl_launch_dependents();
-    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.heads, p.order, p.out,
+    // ClampDen: an all-skipped row leaves l == 0, and 1/0 * 0 is NaN, which the VAE then spreads
+    // across the whole frame. The VAE's own attention already guards this; dense did not.
+    store_dense_output<true, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.heads, p.order, p.out,
                                      [&](int d) { return Pv::v_scale2(p.ops, h, d); });
   }
 }
@@ -853,5 +761,4 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
   }
 }
 
-#endif  // H3_TURING_NAIVE
 }

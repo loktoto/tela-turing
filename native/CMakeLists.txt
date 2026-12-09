@@ -72,7 +72,7 @@ if("75" IN_LIST _h3_archs)
   add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-O3>")
   set_source_files_properties(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/linear/int4_quant.cu"
-    PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-O1>")
+    PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-O2>")
   # Seen by host .cpp too (mlp.cpp routes the w4a8 MLP through the 64 KB path).
   add_compile_definitions(H3_TURING_NAIVE)
 endif()
