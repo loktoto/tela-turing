@@ -33,4 +33,8 @@ void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, 
                         int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
                         cudaStream_t stream);
 
+// sm_75 bisect (TELA_BLOCK_HASH): enqueue a two-kernel FNV-1a hash of h[0, elems) into slot_out.
+void enqueue_block_hash(const __nv_bfloat16* h, std::size_t elems, std::uint64_t* chunks, std::uint64_t* slot_out,
+                        int nch, cudaStream_t stream);
+
 }

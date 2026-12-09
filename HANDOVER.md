@@ -379,3 +379,13 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   CUBLAS_WORKSPACE_CONFIG=:4096:8 (P1/P2) still differ, so cuBLAS split-K workspace
   configuration is not the (sole) cause. Next: per-block hidden-state hash bisection
   of the first DiT step (env-gated), which localises the divergence to one block.
+- Per-block hash bisection (`TELA_BLOCK_HASH=1`, dit.cpp run_dit_blocks_eager + sub-phase
+  hashes in run_block/run_full_attn; kernels in dit_embed.cu): paired 73f renders first
+  diverge at *different* sites across pairs - (0,3) block-end, (3,14) block-end, step0
+  block5 attention-out, step3 block36 mlp-end, step3 block6 qkv-out. Embed output and the
+  first blocks are always identical; hashes at a given site take exactly two values across
+  runs (binary coin-flip). Varying first-divergence site = timing-sensitive race, not a
+  data-deterministic trigger. Prime shared suspects: fused quantize_norm (multi-mod /
+  residual path, only single-mod tested in test_det Phase B) and the second
+  fused_q256_lora_down variant. `norm::project_kernel` audited clean (per-column threads).
+  Next: multi-mod quantize_norm determinism test (Phase G) and/or racecheck.

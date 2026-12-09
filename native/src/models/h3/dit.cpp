@@ -5,6 +5,7 @@
 #include "models/h3/dit_sampler_internal.h"
 
 #include "core/check.h"
+#include "core/log.h"
 #include "core/duty.h"
 #include "core/math.h"
 #include "core/perf.h"
@@ -22,6 +23,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <format>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -33,6 +36,7 @@ namespace h3::model {
 namespace {
 
 constexpr int k_inner = heads * head_dim;
+void bh_sub_hash(const __nv_bfloat16* p, std::size_t elems, const plan::Position& at, int phase, cudaStream_t stream);
 constexpr float k_visual_pin = 0.999f;
 constexpr float k_audio_pin = 1.f;
 constexpr int k_mask_levels = 32;
@@ -312,6 +316,7 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
     perf::Range nvtx_lin("linear");
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
   }
+  bh_sub_hash(qkv_full.data, std::size_t(rows.active_rows) * 3 * k_inner, at, 2, stream);
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
@@ -320,6 +325,7 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
   attn::attend(args, plan, stream);
+  bh_sub_hash(b.attn, std::size_t(at.layout->rows) * k_inner, at, 3, stream);
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
 }
 
@@ -383,6 +389,28 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   }
 }
 
+// sm_75 bisect (env TELA_BLOCK_HASH): FNV-1a hash of the hidden buffer after each block, so
+// paired renders localise the first divergent block. Kernels live in dit_embed.cu.
+struct BlockHashBuf {
+  std::uint64_t *chunks = nullptr, *blocks = nullptr;
+  int nch = 1024;
+  BlockHashBuf() {
+    CUDA_CHECK(cudaMalloc(&chunks, std::size_t(nch) * sizeof(std::uint64_t)));
+    CUDA_CHECK(cudaMalloc(&blocks, 512 * sizeof(std::uint64_t)));
+  }
+};
+bool block_hash_enabled() {
+  static const bool on = std::getenv("TELA_BLOCK_HASH") != nullptr;
+  return on;
+}
+void enqueue_block_hash(BlockHashBuf& bh, const __nv_bfloat16* h, std::size_t elems, int slot, cudaStream_t stream) {
+  embed::enqueue_block_hash(h, elems, bh.chunks, bh.blocks + slot, bh.nch, stream);
+}
+BlockHashBuf* g_block_hash_buf = nullptr;
+void bh_sub_hash(const __nv_bfloat16* p, std::size_t elems, const plan::Position& at, int phase, cudaStream_t stream) {
+  if (g_block_hash_buf) enqueue_block_hash(*g_block_hash_buf, p, elems, 128 + at.block * 4 + phase, stream);
+}
+
 void run_dit_blocks_eager(Model& model, const Request& request, int step, const Modulation& mod,
                           const plan::Settings& attention, bool allow_block_progress, cudaStream_t stream) {
   const Weights& w = model.weights;
@@ -398,6 +426,14 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
     ring->prefetch();
   }
   gpu::PaceWindow pace_window;
+  BlockHashBuf* bh = nullptr;
+  const std::size_t bh_elems = std::size_t(layout.rows) * hidden;
+  if (block_hash_enabled()) {
+    static BlockHashBuf buf;
+    bh = &buf;
+    g_block_hash_buf = bh;
+    enqueue_block_hash(*bh, b.h, bh_elems, 0, stream);  // slot 0: embed output, before block 0
+  }
   for (int block = 0; block < block_count; ++block) {
     const plan::Position at{.step = step, .steps = steps, .block = block, .blocks = block_count, .layout = &layout.plan};
     if (block < model.resident_blocks) {
@@ -408,11 +444,21 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
           rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
       run_block(model, local, at, mod, attention, b.h, stream, &layout);
     }
+    if (bh) enqueue_block_hash(*bh, b.h, bh_elems, block + 1, stream);
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
       model.progress->on_block(model.progress->ctx, step, steps, block + 1, block_count, stream);
     }
+  }
+  if (bh) {
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<std::uint64_t> hs(512);
+    CUDA_CHECK(cudaMemcpy(hs.data(), bh->blocks, hs.size() * sizeof(std::uint64_t), cudaMemcpyDeviceToHost));
+    for (int block = -1; block < block_count; ++block)
+      h3::log("block_hash", std::format("step={} after_block={} hash={:016x}", step, block, hs[std::size_t(block + 1)]));
+    for (int slot = 128; slot < 128 + 4 * block_count; ++slot)
+      h3::log("block_hash", std::format("step={} after_block={} hash={:016x}", step, 1000 + slot, hs[std::size_t(slot)]));
   }
 }
 
@@ -833,6 +879,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     else
       run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
   }
+  bh_sub_hash(b.attn, std::size_t(n) * k_inner, at, 0, stream);
 
   const bool fuse_gate = should_fuse_gate(model.profile);
   const char* gate_off = !fused_quant ? "bf16" : "small_l2";
@@ -848,6 +895,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
     else out_lin.forward(oc, attn_t, y_t, out_hooks);
   }
+  bh_sub_hash(h, std::size_t(n) * hidden, at, 1, stream);
 
   if (!fuse_gate) norm2.residual = linear::Residual{.y = b.y, .gate = table + 2 * hidden};
   ref_post.norm = &norm2;

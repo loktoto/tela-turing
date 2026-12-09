@@ -302,4 +302,32 @@ void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, 
   CUDA_CHECK(cudaGetLastError());
 }
 
+// sm_75 bisect (TELA_BLOCK_HASH): chunk FNV-1a hashes combined in fixed chunk order.
+__global__ void bh_chunk_kernel(const unsigned short* p, std::size_t n, std::uint64_t* out) {
+  const std::size_t chunk = (n + gridDim.x - 1) / gridDim.x;
+  const std::size_t begin = std::size_t(blockIdx.x) * chunk;
+  const std::size_t want = begin + chunk;
+  const std::size_t end = want < n ? want : n;
+  std::uint64_t h = 1469598103934665603ull;
+  for (std::size_t i = begin; i < end; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  out[blockIdx.x] = h;
+}
+__global__ void bh_reduce_kernel(const std::uint64_t* chunks, int nch, std::uint64_t* out) {
+  std::uint64_t h = 1469598103934665603ull;
+  for (int i = 0; i < nch; ++i) {
+    h ^= chunks[i];
+    h *= 1099511628211ull;
+  }
+  *out = h;
+}
+void enqueue_block_hash(const __nv_bfloat16* h, std::size_t elems, std::uint64_t* chunks, std::uint64_t* slot_out,
+                        int nch, cudaStream_t stream) {
+  bh_chunk_kernel<<<nch, 1, 0, stream>>>(reinterpret_cast<const unsigned short*>(h), elems, chunks);
+  bh_reduce_kernel<<<1, 1, 0, stream>>>(chunks, nch, slot_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }
