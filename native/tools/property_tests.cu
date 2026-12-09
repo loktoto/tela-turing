@@ -315,9 +315,87 @@ static void test_cp_async16() {
   cudaFree(dS), cudaFree(dD);
 }
 
+// P7: many tiles with a peaky key distribution, so most tiles take the "skipped" branch of the
+// attention loop. Two identical query rows must still produce identical output rows. The sm_75
+// register-prefetch bug that produced ghosting only showed up on this path.
+static void test_attn_skipped_tiles() {
+  const int rows = 4096, heads = 1, hd = 128;
+  Attn a;
+  attn_setup(a, rows, heads);
+  fill_bf16(a.q, size_t(rows) * heads * hd, 55, 1.f);
+  std::vector<__nv_bfloat16> hk(size_t(rows) * heads * hd), hv(hk.size());
+  for (int r = 0; r < rows; ++r)
+    for (int d = 0; d < hd; ++d) {
+      // Row 0 dominates every score, so after the first tile the running max is far above the
+      // rest and the loop takes the `continue` branch for nearly every later tile.
+      const float kk = (r == 0) ? 4.f : 0.02f * float((r * 7 + d) % 13);
+      const float vv = (r == 0) ? 1.f : -0.1f + 0.01f * float((r + d) % 17);
+      hk[size_t(r) * hd + d] = __float2bfloat16(kk);
+      hv[size_t(r) * hd + d] = __float2bfloat16(vv);
+    }
+  CK(cudaMemcpy(a.k, hk.data(), hk.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(a.v, hv.data(), hv.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  std::vector<__nv_bfloat16> hq(size_t(rows) * heads * hd);
+  CK(cudaMemcpy(hq.data(), a.q, hq.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+  for (int d = 0; d < hd; ++d) hq[size_t(3000) * hd + d] = hq[size_t(100) * hd + d];
+  CK(cudaMemcpy(a.q, hq.data(), hq.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  attn_run(a);
+  const auto o = attn_get(a);
+  int diff = 0;
+  for (int d = 0; d < hd; ++d)
+    if (__bfloat162float(o[size_t(100) * hd + d]) != __bfloat162float(o[size_t(3000) * hd + d])) ++diff;
+  char buf[160];
+  snprintf(buf, sizeof buf, "%d/%d elements differ (64 tiles, mostly skipped)", diff, hd);
+  report("P7 attn skipped-tile inv.", diff == 0, buf);
+}
+
+// P8: dense attention is independent of launch configuration. The same prepared operands run
+// through three warp/stage shapes (which take different P*V code paths) must agree bit for bit.
+// A staging bug in the sm_75 register-prefetch path shows up as a config-dependent result.
+static void test_attn_cross_config() {
+  const int rows = 8192, heads = 2, hd = 128;
+  Attn a;
+  attn_setup(a, rows, heads);
+  fill_bf16(a.q, size_t(rows) * heads * hd, 77, 1.f);
+  fill_bf16(a.k, size_t(rows) * heads * hd, 88, 1.f);
+  fill_bf16(a.v, size_t(rows) * heads * hd, 99, 1.f);
+  const h3::attn::Path path = h3::attn::Path::mma_int8;
+  prepare_dense(path, a.src, a.order, rows, heads, a.ops, a.s);
+  CK(cudaStreamSynchronize(a.s));
+
+  std::vector<__nv_bfloat16> outs[3];
+  const Shape shapes[3] = {Shape{12, 3}, Shape{8, 3}, Shape{4, 2}};
+  for (int s = 0; s < 3; ++s) {
+    run_dense(path, a.src, a.order, rows, heads, a.ops, shapes[s], a.out, a.s);
+    CK(cudaStreamSynchronize(a.s));
+    outs[s] = attn_get(a);
+  }
+  int diff83 = 0, diff42 = 0, nonfinite = 0;
+  double mean0 = 0, mean2 = 0, mx0 = 0, mx2 = 0;
+  for (size_t i = 0; i < outs[0].size(); ++i) {
+    const float x = __bfloat162float(outs[0][i]);
+    const float y = __bfloat162float(outs[2][i]);
+    mean0 += std::fabs(x);
+    mean2 += std::fabs(y);
+    mx0 = std::max(mx0, double(std::fabs(x)));
+    mx2 = std::max(mx2, double(std::fabs(y)));
+    if (!std::isfinite(x)) ++nonfinite;
+    if (__bfloat162float(outs[1][i]) != x) ++diff83;
+    if (y != x) ++diff42;
+  }
+  mean0 /= outs[0].size();
+  mean2 /= outs[0].size();
+  char buf[256];
+  snprintf(buf, sizeof buf, "12x3 vs 8x3: %d differ; vs 4x2: %d differ; nonfinite=%d; |12x3| mean=%.4g max=%.4g; |4x2| mean=%.4g max=%.4g",
+           diff83, diff42, nonfinite, mean0, mx0, mean2, mx2);
+  report("P8 attn cross-config", diff83 == 0 && diff42 == 0 && nonfinite == 0, buf);
+}
+
 int main() {
   test_attn_row_invariance();
   test_attn_key_symmetry();
+  test_attn_skipped_tiles();
+  test_attn_cross_config();
   test_gemm();
   test_bf16_mma();
   test_cp_async16();

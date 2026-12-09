@@ -248,3 +248,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   INT8 160.6 TOPS, INT4 323.3 TOPS. At those sustained peaks the six-step DiT work
   (~14.4 PFLOP) needs ~111 s at 100% utilisation, so a 150 s wall-clock target
   (DiT budget ~108 s after load/encode/VAE) is at the measured hardware floor.
+- Attention register-prefetch chunk-count bug found by the new cross-config property
+  test (P8 in `native/tools/property_tests.cu`): `load_next`/`store_next` hardcoded two
+  16-byte chunks per thread, which only covers the tile when there are >=256 threads.
+  The 4-warp shape (128 threads) silently loaded half of each K/V tile (99.7% of outputs
+  differed from the 12-warp shape). Chunk counts are now derived from the thread count.
+  P8 compares 12x3 vs 8x3 vs 4x2 bit-for-bit and passes after the fix; before the fix it
+  failed with 2,089,914 differing elements. Production shapes (12/8 warps) were unaffected.

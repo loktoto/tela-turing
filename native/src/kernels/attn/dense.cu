@@ -501,7 +501,9 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   // sm_75 has no cp.async, so issue() would stall on the global load exactly where it is called.
   // Load the next stage into registers there and store it to shared memory after the tile's
   // compute instead (same treatment as the w4a8 GEMM mainloop).
-  uint4 pf_k[2], pf_v[2], pf_s, pf_p;
+  constexpr int pf_kc = (k_bytes / 16 + threads - 1) / threads;
+  constexpr int pf_vc = (Pv::v_bytes / 16 + threads - 1) / threads;
+  uint4 pf_k[pf_kc], pf_v[pf_vc], pf_s, pf_p;
   auto st16 = [](std::uint32_t dst, const uint4& v) {
     asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                  : "memory");
@@ -509,12 +511,12 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   auto load_next = [&]() {
     constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
 #pragma unroll
-    for (int n = 0; n < 2; ++n)
+    for (int n = 0; n < pf_kc; ++n)
       pf_k[n] = (n * threads < kc && tid + n * threads < kc)
                     ? *reinterpret_cast<const uint4*>(ksrc + 16 * threads * n)
                     : make_uint4(0, 0, 0, 0);
 #pragma unroll
-    for (int n = 0; n < 2; ++n)
+    for (int n = 0; n < pf_vc; ++n)
       pf_v[n] = (n * threads < vc && tid + n * threads < vc)
                     ? *reinterpret_cast<const uint4*>(vsrc + 16 * threads * n)
                     : make_uint4(0, 0, 0, 0);
@@ -528,10 +530,10 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
     const std::uint32_t st = base + slot * S::stage;
 #pragma unroll
-    for (int n = 0; n < 2; ++n)
+    for (int n = 0; n < pf_kc; ++n)
       if (n * threads < kc && tid + n * threads < kc) st16(st + kdst + 16 * threads * n, pf_k[n]);
 #pragma unroll
-    for (int n = 0; n < 2; ++n)
+    for (int n = 0; n < pf_vc; ++n)
       if (n * threads < vc && tid + n * threads < vc) st16(st + vdst + 16 * threads * n, pf_v[n]);
     if (tid < tile * 8 / 16) st16(base + S::scales + slot * S::per_stage + 16 * tid, pf_s);
     if constexpr (Pv::has_tile_v)
