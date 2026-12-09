@@ -793,7 +793,10 @@ void dispatch_gemm_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate 
 namespace detail {
 
 bool use_n_serpentine_swizzle(int dev) {
-  return dev >= 0 && dev < 64 && device_l2_bytes(dev) < (32ull << 20);
+  (void)dev;
+  // Same-session A/B on sm_75 (bench_dit x3 each): serpentine OFF wins every shape
+  // (qkv +1.9%, out +4.9%, fc1 +1.1%, fc2 +3.3%; GEMM-only 48.2s vs 49.3s).
+  return false;
 }
 
 void run_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_bfloat16* lora_t, cudaStream_t stream) {

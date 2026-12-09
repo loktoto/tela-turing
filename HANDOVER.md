@@ -514,3 +514,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   reverted to serpentine ON (shipped configuration). Proper A/B needs same-session
   alternating builds. Attention remains staging/bandwidth bound (PV ablation);
   query-tile enlargement via warps was already slower at 16 warps in sweep.
+- Serpentine same-session A/B resolved (bench_dit x3 each, tight variance): OFF wins
+  every shape (qkv 74.2 vs 75.7ms, out 24.2 vs 25.4ms, fc1 93.3 vs 94.3ms, fc2 49.4 vs
+  51.1ms; GEMM-only 48.2s vs 49.3s @4 steps). Serpentine now permanently OFF on sm_75
+  (use_n_serpentine_swizzle returns false; grp_n becomes 8 via map_cta). Earlier
+  cross-session render timings (22.7s vs 27.0s @73f) were thermal/clock variance.
+  GEMM still 87-96 TOPS, attention 84 TOPS staging-bound; 150s wall needs structural
+  tile/staging changes on both, not tuning knobs (grp/shape/prefetch all swept).
