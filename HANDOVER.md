@@ -559,3 +559,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   dominates small deltas; same-session A/B required). Remaining speed levers are
   structural: scores_and_scale address hoisting, GEMM mainloop B-stage barrier audit
   (also the race suspect), or accepting ~231s wall.
+- scores_and_scale address hoist A/B (same session): identical performance
+  (241.7/243.7/244.1ms hoisted vs 241.7/242.0/244.1ms original) - the compiler already
+  CSEs the swizzle offsets; PTX integer counts were pre-ptxas inflation. Hoisted code
+  kept (verified by property tests 10/10). Attention remains staging-latency bound at
+  ~100 TOPS in good-clock sessions (84 in cold ones); PV/pack/MMA are all free.
+  Remaining structural lever is the sync-copy staging latency itself (sm_75 has no
+  cp.async; register prefetch already hides part of it).

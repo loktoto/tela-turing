@@ -268,22 +268,30 @@ __device__ __forceinline__ void scores_and_scale(uint32_t kt, const float2* ks, 
   top[0] = top[1] = -3e38f;
   if constexpr (PairQk) {
     uint32_t b0[4], b1[4];
-    ldsm4(b0, kt + swizzle_xor8(r, col, head_dim));
+    const int swr[8] = {swizzle_xor8(r, col, head_dim), swizzle_xor8(8 + r, col, head_dim),
+                        swizzle_xor8(16 + r, col, head_dim), swizzle_xor8(24 + r, col, head_dim),
+                        swizzle_xor8(32 + r, col, head_dim), swizzle_xor8(40 + r, col, head_dim),
+                        swizzle_xor8(48 + r, col, head_dim), swizzle_xor8(56 + r, col, head_dim)};
+    const int swr4[8] = {swizzle_xor8(r, 4 + col, head_dim), swizzle_xor8(8 + r, 4 + col, head_dim),
+                         swizzle_xor8(16 + r, 4 + col, head_dim), swizzle_xor8(24 + r, 4 + col, head_dim),
+                         swizzle_xor8(32 + r, 4 + col, head_dim), swizzle_xor8(40 + r, 4 + col, head_dim),
+                         swizzle_xor8(48 + r, 4 + col, head_dim), swizzle_xor8(56 + r, 4 + col, head_dim)};
+    ldsm4(b0, kt + swr[0]);
 #pragma unroll
     for (int np = 0; np < 4; ++np) {
       const int nt0 = 2 * np, nt1 = nt0 + 1;
       int s0[4] = {0, 0, 0, 0}, s1[4] = {0, 0, 0, 0};
-      ldsm4(b1, kt + swizzle_xor8(nt1 * 8 + r, col, head_dim));
+      ldsm4(b1, kt + swr[nt1]);
       mma_s8(s0, qa[0], b0[0], b0[1]);
       mma_s8(s1, qa[0], b1[0], b1[1]);
       mma_s8(s0, qa[1], b0[2], b0[3]);
-      ldsm4(b0, kt + swizzle_xor8(nt0 * 8 + r, 4 + col, head_dim));
+      ldsm4(b0, kt + swr4[nt0]);
       mma_s8(s1, qa[1], b1[2], b1[3]);
-      ldsm4(b1, kt + swizzle_xor8(nt1 * 8 + r, 4 + col, head_dim));
+      ldsm4(b1, kt + swr4[nt1]);
       mma_s8(s0, qa[2], b0[0], b0[1]);
       mma_s8(s1, qa[2], b1[0], b1[1]);
       mma_s8(s0, qa[3], b0[2], b0[3]);
-      if (np + 1 < 4) ldsm4(b0, kt + swizzle_xor8((nt0 + 2) * 8 + r, col, head_dim));
+      if (np + 1 < 4) ldsm4(b0, kt + swr[nt0 + 2]);
       mma_s8(s1, qa[3], b1[2], b1[3]);
       const float4 kq0 = *reinterpret_cast<const float4*>(ks + nt0 * 8 + c);
       const float4 kq1 = *reinterpret_cast<const float4*>(ks + nt1 * 8 + c);
