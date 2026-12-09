@@ -898,6 +898,24 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
   for (int g = 0; g < (K / GroupSize); ++g) {
     const int sst_nxt = (sst == 2) ? 0 : (sst + 1);
 
+    auto wsc = [&](int idx) -> __half {
+      if (!valid_n_row<IsDualSwiGLU>(bn, N, N >> 1, idx)) return __float2half(0.f);
+      return w_scale[wide_off(g, N, std::size_t(map_n_row<IsDualSwiGLU>(bn, N >> 1, idx)))];
+    };
+    auto xsc = [&](int idx) -> __half {
+      return (bm + idx < M) ? s_x[wide_off(g, s_x_stride, std::size_t(bm + idx))] : __float2half(0.f);
+    };
+    // Preload only the activation scales: they are re-read for every ni2 otherwise.
+    const int wm_pre = (tid >> 7) & 1;
+    const int gid_pre = (tid & 31) >> 2;
+    __half xs_pre[4][2];
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      const int r0 = wm_pre * 64 + mi * 16 + gid_pre;
+      xs_pre[mi][0] = xsc(r0);
+      xs_pre[mi][1] = xsc(r0 + 8);
+    }
+
     auto rescale_ni2 = [&](int p_ni2) {
       const int wm = (tid >> 7) & 1, wn = (tid >> 5) & 3;
       const int gid = (tid & 31) >> 2, t4 = tid & 3;
@@ -906,20 +924,12 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       // Turing's 64 KB dynamic shared-memory limit).
       const int ib0 = warp_n_base<IsDualSwiGLU>(wn, p0) + t4 * 2;
       const int ib1 = warp_n_base<IsDualSwiGLU>(wn, p1) + t4 * 2;
-      auto wsc = [&](int idx) -> __half {
-        if (!valid_n_row<IsDualSwiGLU>(bn, N, N >> 1, idx)) return __float2half(0.f);
-        return w_scale[wide_off(g, N, std::size_t(map_n_row<IsDualSwiGLU>(bn, N >> 1, idx)))];
-      };
-      auto xsc = [&](int idx) -> __half {
-        return (bm + idx < M) ? s_x[wide_off(g, s_x_stride, std::size_t(bm + idx))] : __float2half(0.f);
-      };
       const __half2 sw0 = __halves2half2(wsc(ib0), wsc(ib0 + 1));
       const __half2 sw1 = __halves2half2(wsc(ib1), wsc(ib1 + 1));
 #pragma unroll
       for (int mi = 0; mi < 4; ++mi) {
-        const int r0 = wm * 64 + mi * 16 + gid;
-        const __half2 s0 = __half2half2(xsc(r0));
-        const __half2 s1 = __half2half2(xsc(r0 + 8));
+        const __half2 s0 = __half2half2(xs_pre[mi][0]);
+        const __half2 s1 = __half2half2(xs_pre[mi][1]);
         acc_h2[mi][p0][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p0][0]), i32_div1024(d[mi][p0][1])), sw0), s0, acc_h2[mi][p0][0]);
         acc_h2[mi][p0][1] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p0][2]), i32_div1024(d[mi][p0][3])), sw0), s1, acc_h2[mi][p0][1]);
         acc_h2[mi][p1][0] = __hfma2(__hmul2(__floats2half2_rn(i32_div1024(d[mi][p1][0]), i32_div1024(d[mi][p1][1])), sw1), s0, acc_h2[mi][p1][0]);

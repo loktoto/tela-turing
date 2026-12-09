@@ -255,3 +255,14 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   differed from the 12-warp shape). Chunk counts are now derived from the thread count.
   P8 compares 12x3 vs 8x3 vs 4x2 bit-for-bit and passes after the fix; before the fix it
   failed with 2,089,914 differing elements. Production shapes (12/8 warps) were unaffected.
+- W4A8 GEMM rescale breakdown (`bench_dit.cu`, rank=0, 4-step extrapolation):
+  full 52.0 s; without B unpack 47.7 s; without rescale arithmetic 26.5 s;
+  with constant scales (loads removed, arithmetic kept) 45.6 s.
+  So rescale arithmetic ~19.1 s, scale loads ~6.4 s, unpack ~4.3 s.
+  Preloading the activation scales into registers (sx only) keeps most of the load
+  saving without the register pressure of also preloading weight scales:
+  58.8 s -> 56.9 s extrapolated at rank=32, and the full native render improved
+  DiT 236.17 s -> 226.78 s (wall 279.05 s -> 261.62 s, POV-480p-clean3).
+  The remaining rescale cost is the int32->fp16 conversion and half2 multiply-add
+  chain per group; the accumulator register pressure (128 int32 partials plus the
+  fp16 accumulator) is what blocks a wider preload.
