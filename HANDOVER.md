@@ -470,3 +470,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   (HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\EnableDebugInterface=1 and
   HKLM\SOFTWARE\NVIDIA Corporation\GPUDebugger\EnableInterface=1); verified unset.
   Once set, run D:\Tela\_src\run_race.ps1 (sanitizer via pip package, CUDA_PATH set).
+- Racecheck (admin regkeys set by user): 0 hazards on multiply+swiglu rank32 and on
+  dense attention single launches @8820 (test_race.cu/test_race2.cu via pip-installed
+  compute-sanitizer 2026.4.0, no UAC needed for the tool itself). Memcheck: 0 errors
+  (no OOB/misaligned). map_cta tile mapping proven bijective by construction (incl.
+  partial last group + serpentine flip). Remaining suspects: divergent-barrier UB
+  (synccheck running), uninitialized arena reads in the full pipeline (initcheck on a
+  real render), or the bf16 MMA core itself (E6 direct-global bypass was clean x2
+  sessions but ~50% slower DiT; E9 kept the MMA core and still flaked 1/24).
