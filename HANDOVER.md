@@ -452,3 +452,14 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   Next diagnostics: E8 __threadfence_block() before MMA reads; E9 scalar smem fragment
   assembly bypassing ldmatrix. W2 render died silently mid-DiT once (no CUDA error text);
   W1 with same binary completed - treat as transient unless it recurs.
+- E8/E9 diagnostics: __threadfence_block() before MMA reads did not fix (M1 4 hashes);
+  scalar smem fragment assembly bypassing ldmatrix (E9) is CPU-correct (test_svd PASS)
+  but C1 sync pairs still flaked 1/24, so ldmatrix alone is not the culprit either.
+  E9 reverted to the ldmatrix original. compute-sanitizer obtained without admin via
+  pip package nvidia-cuda-sanitizer-api (D:\Tela\_src\sanitizer_pkg, v2026.4.0), but
+  racecheck on Windows/WDDM requires the GPU debugger interface registry keys
+  (HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\EnableDebugInterface=1 and
+  HKLM\SOFTWARE\NVIDIA Corporation\GPUDebugger\EnableInterface=1) which need an
+  administrator - blocked pending user approval. Runner: D:\Tela\_src\run_race.ps1
+  (CUDA_PATH + bin\x86_64 on PATH; DLLs also copied beside exe). test_race.cu is the
+  single-launch multiply+swiglu rank32 probe.
