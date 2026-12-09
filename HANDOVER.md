@@ -543,3 +543,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   bound at ~84-100 TOPS depending on clock session; GEMM 87-96 TOPS. Tuning knobs are
   exhausted (shapes/grp/serpentine/prefetch/swizzle all swept); reaching DiT <=108s
   needs structural kernel work beyond this session's remaining budget.
+- PTX static analysis of attend_dense<PvInt8,12,3> (dense_ptx.txt via nvcc -ptx):
+  main tile loop body ~1100 instructions: 256 MMA (128 QK s8.s8 + 128 PV u8.s8),
+  ~600 integer/address ops (add.s32 184, mov 230, shifts/masks ~180), 130 FMA,
+  34 ex2, 48 cvt, 48 ldmatrix. Tensor ops are only ~23% of loop instructions; the
+  kernel is issue/overhead bound, not MMA or bandwidth bound (consistent with PV-skip
+  and pack-stub ablations showing no change, and 16-warp being slower). Next: read
+  scores_and_scale for per-iteration address recomputation and hoist offsets; A/B
+  same-session with bench_attn. Cross-session timings remain unreliable (+-20%).
