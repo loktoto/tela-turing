@@ -13,11 +13,16 @@
 //                                 cannot (scalar fallback).
 //  P6 cp_async16 fallback      : the sm_75 synchronous 16-byte global->shared copy moves all
 //                                 16 bytes, including the predicated zero fill.
+//  P9 LoRA fixed-point accum.  : many blocks' fixed-point atomic adds into one buffer are
+//                                 exact and order-independent (bit-identical across launches
+//                                 and equal to the exact integer-scale sum); the float
+//                                 atomicAdd this replaced rounded in scheduling order.
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma_emul.cuh"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/int4_common.cuh"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -391,6 +396,45 @@ static void test_attn_cross_config() {
   report("P8 attn cross-config", diff83 == 0 && diff42 == 0 && nonfinite == 0, buf);
 }
 
+// P9: fixed-point LoRA partials accumulation is exact and order-independent. B blocks each
+// add their partials into the same buffer via atomic_add_lora_fixed; the result must equal
+// the exact integer-scale sum (CPU int64) and be bit-identical across launches.
+__global__ void p9_kernel(float* buf, const float* parts) {
+  if (threadIdx.x != 0) return;
+  const int b = blockIdx.x;
+  for (int e = 0; e < 64; ++e) h3::linear::int4::detail::atomic_add_lora_fixed(buf + e, parts[b * 64 + e]);
+}
+static void test_lora_fixed() {
+  const int B = 257, E = 64;
+  std::vector<float> hp(size_t(B) * E);
+  unsigned st = 12345;
+  auto rnd = [&]() { st = st * 1664525u + 1013904223u; return st >> 8; };
+  for (auto& v : hp) v = float(int(rnd() % 4000) - 2000) / 1000.0f * 3.0f;
+  std::vector<std::int64_t> expect(E, 0);
+  for (int b = 0; b < B; ++b)
+    for (int e = 0; e < E; ++e) expect[e] += (std::int64_t)std::lrintf(hp[size_t(b) * E + e] * 65536.0f);
+  float *dp = nullptr, *db = nullptr;
+  CK(cudaMalloc(&dp, hp.size() * 4));
+  CK(cudaMalloc(&db, E * 4));
+  CK(cudaMemcpy(dp, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice));
+  std::vector<std::int32_t> out1(E), out2(E);
+  for (int run = 0; run < 2; ++run) {
+    CK(cudaMemset(db, 0, E * 4));
+    p9_kernel<<<B, 32>>>(db, dp);
+    CK(cudaDeviceSynchronize());
+    auto& out = run == 0 ? out1 : out2;
+    CK(cudaMemcpy(out.data(), db, E * 4, cudaMemcpyDeviceToHost));
+  }
+  int bad = 0;
+  for (int e = 0; e < E; ++e)
+    if (out1[e] != out2[e] || out1[e] != expect[e]) ++bad;
+  char buf[160];
+  snprintf(buf, sizeof buf, "%d/%d elements differ from exact integer sum or across launches", bad, E);
+  report("P9 lora fixed-point accum", bad == 0, buf);
+  cudaFree(dp);
+  cudaFree(db);
+}
+
 int main() {
   test_attn_row_invariance();
   test_attn_key_symmetry();
@@ -399,6 +443,7 @@ int main() {
   test_gemm();
   test_bf16_mma();
   test_cp_async16();
+  test_lora_fixed();
   printf("\n%s (%d failing)\n", failures ? "PROPERTY TESTS: FAIL" : "PROPERTY TESTS: ALL PASS", failures);
   return failures ? 1 : 0;
 }

@@ -463,3 +463,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   administrator - blocked pending user approval. Runner: D:\Tela\_src\run_race.ps1
   (CUDA_PATH + bin\x86_64 on PATH; DLLs also copied beside exe). test_race.cu is the
   single-launch multiply+swiglu rank32 probe.
+- P9 added to native/tools/property_tests.cu: fixed-point LoRA accumulation exactness
+  (257 blocks atomic-adding into one buffer == CPU int64 integer-scale sum, bit-identical
+  across launches). Full suite 10/10 PASS (P1,P2,P7,P8,P3,P4,P5a,P5b,P6,P9) rebuilt via
+  run_prop.ps1 flags. Racecheck remains blocked on the two admin registry keys
+  (HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\EnableDebugInterface=1 and
+  HKLM\SOFTWARE\NVIDIA Corporation\GPUDebugger\EnableInterface=1); verified unset.
+  Once set, run D:\Tela\_src\run_race.ps1 (sanitizer via pip package, CUDA_PATH set).
