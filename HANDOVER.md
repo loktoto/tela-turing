@@ -239,3 +239,12 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   kernel (35.6 s vs 26.1 s extrapolated in `bench_branch.cu`), so it was removed again.
   cuBLAS FP16 with FP32 output reaches 41-43 TFLOPS on the large-K shapes
   (`bench_cublas2.cu`), but the BF16-output epilogue does not.
+- Threadblock swizzle group experiments in the w4a8 GEMM (`map_cta` grp_n) were measured
+  with `bench_dit.cu` (rank=32): grp_n=2 -> 63.7 s, grp_n=4 (current) -> 58.8 s,
+  grp_n=8 -> 61.9 s extrapolated. grp_n=4 kept.
+- Attention shape sweep (`bench_attn.cu`, rows=29160): 8x3 and 12x2 at 275.7 ms vs the
+  current 12x3 at 278.4 ms; 16 warps much slower (469-493 ms). No change.
+- Raw MMA peaks (`bench_peak.cu`, dependent-chain microbenchmark): FP16 39.8 TFLOPS,
+  INT8 160.6 TOPS, INT4 323.3 TOPS. At those sustained peaks the six-step DiT work
+  (~14.4 PFLOP) needs ~111 s at 100% utilisation, so a 150 s wall-clock target
+  (DiT budget ~108 s after load/encode/VAE) is at the measured hardware floor.
