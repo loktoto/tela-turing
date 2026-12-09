@@ -300,3 +300,7 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   before and after it fixes the corruption the real-shape test exposed (21/169 sampled
   outputs bad -> 0/169). Full render: DiT 226.78 s -> 197.23 s, wall 261.62 s -> 231 s
   (`POV-480p-clean5`), 240 distinct frames, frame 120 clean.
+- Branch routing experiment: disabling the fast tensor-core branch path on sm_75
+  (routing rank-128 adapters through `bf16_gemm`) made the 73-frame DiT slower
+  (46.60 s -> 51.59 s), so it was reverted. Current 73-frame profile (six steps):
+  W4A8 GEMM 24.7 s, dense attention 7.9 s, LoRA branch ~10.9 s, fused quant ~2.8 s.
