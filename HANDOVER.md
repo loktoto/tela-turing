@@ -530,3 +530,9 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   all clean (@8820 all tools, @29160 racecheck). Decision: ship staging version
   (fast, +-1ULP nondeterminism, 6-step renders visually clean) and move to structural
   speed work, or ship direct-global SVD (deterministic plain path, ~50% slower DiT).
+- Correction on attention ablations: ablation2 (112ms) was a cross-session clock artifact.
+  Same-session evidence: pack_softmax stubbed = 242.00ms vs baseline 241.99ms in the
+  adjacent session - pack_softmax and PV are both effectively free; attend time is
+  staging/latency bound (sync cp.async fallback loads). All cross-session timing
+  comparisons are unreliable on this GPU (thermal clock variance +-20%); future A/B
+  must interleave variants within one session (serpentine script pattern).
