@@ -500,3 +500,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   289.87ms, 10/10 PASS). DiT budget @6 steps ~197s = GEMM ~74s + attention ~87s + other
   ~36s; reaching <=108s needs ~130+ TOPS on both GEMM and attention (structural work,
   not shape tuning). Race hunt remains open (session-varying flake rates).
+- Attention ablation: skipping PvInt8::pv_accum entirely leaves attend time unchanged
+  (291.78ms vs 289.87ms baseline @29160, 12x3) - the dense kernel is bound by K/V smem
+  staging (global->shared traffic ~94GB per attend call, ~325GB/s effective), not by PV
+  MMA. Speed lever is therefore larger query tiles (fewer redundant K/V loads per query
+  row) or better L2 reuse via block scheduling, not MMA throughput. Prefetch-off was
+  slower (312ms). GEMM at 87-95 TOPS. DiT @6 steps ~ GEMM 74s + attn 87s + other ~36s;
+  <=108s needs structural work on staging/tile sizes, not shape tuning (exhausted).
