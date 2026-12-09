@@ -423,3 +423,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   0/64, attn 0/64. The two test_det flakes at correct allocations (Phase E multiply
   rank32 29B, Phase C attn 5B, ~1/150 compares) remain unexplained and much rarer than
   the artifact. Next: back-to-back hash hunt at the exact Phase E/C configs (29160).
+- Back-to-back hunt at exact Phase E config (test_hunt.cu): multiply rank32 @29160
+  flakes for real (4 distinct hashes / 48 launches); attention @29160 clean 48/48.
+  Small-shape CPU-reference test (test_svd.cu, 256x256x512 rank32): correct vs double
+  (maxerr 0.014, identical across 3 runs) - so add_svd_r32 addressing is right and the
+  race is large-shape/back-to-back timing only, in the smem stage reuse between
+  run_mainloop and add_svd_r32 (no syncthreads between them in gemm_kernel; mainloop
+  tail syncthreads covers only pre-rescale reads). Next: sync-vs-back-to-back control
+  at 29160, lora_up=nullptr control, and inspect mainloop tail / smem union reuse.
