@@ -372,3 +372,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   paths (mod ranges, chunked `begin`, gate tables), stale arena reads, or per-run config
   selection. Next: CUPTI kernel-sequence diff between two renders, then per-block hash
   bisection of the first DiT step.
+- CUPTI sequence diff (N1/N2, coffee 73f): 6363 launches, 54 distinct kernels, identical
+  counts and identical ordered sequence. Per-run kernel/config selection is exonerated.
+  cuBLASLt appears only as 9 magma launches clustered at the first DiT blocks (bf16
+  swiglu path) plus 3 VAE-decode GEMMs after the latent dump. Paired renders with
+  CUBLAS_WORKSPACE_CONFIG=:4096:8 (P1/P2) still differ, so cuBLAS split-K workspace
+  configuration is not the (sole) cause. Next: per-block hidden-state hash bisection
+  of the first DiT step (env-gated), which localises the divergence to one block.
