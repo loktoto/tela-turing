@@ -436,8 +436,18 @@ reduce_prompt_attn_kernel(const __nv_bfloat16* __restrict__ clip_qkv, const __nv
   const float inv_norm = (l > 0.0f) ? (1.0f / (l * float(q_samples * q_heads))) : 0.0f;
   for (int k = 0; k <= max_k; ++k) {
     const float s = dot_key(k);
-    if (d == 0) atomicAdd(&out_attn[k], expf(s - m) * inv_norm);
+    if (d == 0) {
+      // Fixed-point atomic accumulation: integer addition is order-independent, unlike the
+      // float atomicAdd this replaces, so the captured saliency sums are run-to-run stable.
+      const float v = expf(s - m) * inv_norm;
+      atomicAdd(reinterpret_cast<unsigned int*>(&out_attn[k]), unsigned int(v * 2147483648.0f + 0.5f));
+    }
   }
+}
+
+__global__ void fixed_to_float_kernel(float* __restrict__ out, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = float(reinterpret_cast<unsigned int*>(out)[i]) * (1.0f / 2147483648.0f);
 }
 
 __device__ int find_span(const std::int32_t* segs, int span_count, int r) {
@@ -714,6 +724,8 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
   dim3 grid(q_samples, q_heads);
   reduce_prompt_attn_kernel<<<grid, k_head_dim, 0, stream>>>(clip_qkv, prefix_k, cached_rows, prompt_begin, q_stride,
                                                              q_samples, q_heads, kv_heads, out_attn);
+  const int n = cached_rows + clip_rows;
+  fixed_to_float_kernel<<<(n + 255) / 256, 256, 0, stream>>>(out_attn, n);
   CUDA_CHECK(cudaGetLastError());
 }
 

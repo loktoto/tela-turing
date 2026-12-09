@@ -324,3 +324,7 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   or floating-point atomic reductions (e.g. the qwen3vl attention pooling kernel).
   CUDA Toolkit install for compute-sanitizer was attempted via winget but requires
   administrator elevation (UAC cancelled); racecheck remains unavailable here.
+- Fixed-point deterministic accumulation in `reduce_prompt_attn_kernel`: the saliency
+  sums now use unsigned fixed-point atomic adds (exact regardless of order) converted
+  back to float afterwards. Two identical 241-frame coffee renders still differ after
+  this fix, so this kernel was not the (only) nondeterminism source at long lengths.
