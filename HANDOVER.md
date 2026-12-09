@@ -405,3 +405,14 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   end-to-end race is composition-level: prime suspect is async qkv-stats D2H in plan::finish
   vs host-side plan reads in begin_block/make (binary coin-flip fits a missing wait), or
   nn::Ctx arena slice stale reads. Next: audit wait_d2h call sites vs stats consumers.
+- Flake caught in isolation (test_det 2-iter run): multiply rank32 fc1 29 mismatching
+  bytes; attn prep+run 5 bytes. Hole scan (0xABAB sentinel): GEMM (rank0/rank32/swiglu)
+  and attention write every output element - not unwritten tiles. Focused flake hunt
+  (test_flake.cu, M=8820 multiply rank32 x64 pairs): 4/64 iters flaked, each time in a
+  SINGLE row within a ~128-216 col band (one output tile): rows 2627, 4019, 539(x2).
+  Attention normed at 8820: 0/64. So multiply_swiglu/plain GEMM's rank32 SVD epilogue
+  (add_svd_r32 smem staging / ldmatrix A-fragment) intermittently corrupts one row
+  fragment (mi/gid lane group). Barriers in add_svd_r32 and the sm75 sync cp.async
+  fallback (h3_sync_copy16_pred) audit clean on inspection; next: capture the actual
+  wrong values at flake positions (stale-tile values vs scaled/garbage) and run a
+  rank0 control loop to confirm the SVD stage is the differentiator.
