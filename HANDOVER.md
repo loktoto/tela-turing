@@ -276,3 +276,15 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   guard is the sole cause; the trigger is length/timing dependent (consistent with the
   intermittent all-inf latent failures on long clips). The six-step kiss renders at
   241 frames are clean. Root cause remains open.
+- Smem scale buffers restored in the w4a8 GEMM (A stages 3 -> 2 to fit the 64 KiB limit,
+  `sA`/`sB` scale slots loaded by `issue_scales`, rescale reads shared memory). The first
+  version raced: with two A stages the prefetched tile is stored into the buffer just
+  consumed, and the next tile's ldmatrix reads raced the stores (P3/P4 failed with
+  80,899 / 270,250 differing elements). An sm_75-only barrier after the A-store fixes it
+  (P3/P4 pass again). `bench_dit.cu` rank=32: 56.9 s -> 47.7 s extrapolated (4 steps);
+  GEMM now 88-103 TOPS by shape.
+- The smem-scales/A2 variant above is **corrupt at real DiT shapes** despite passing the
+  small-shape property tests: the full six-step render (POV-480p-clean4) shows horizontal
+  banding corruption. P3/P4 at N=512,K=1024 did not trigger it. Reverted to the
+  sx-preload version (wall 261.62 s). Do not retry A=2 without a real-shape correctness
+  test (fc1 shape, M=29160) in the property suite.
