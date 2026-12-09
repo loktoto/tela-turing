@@ -351,6 +351,145 @@ int main() {
     cudaFree(dx1); cudaFree(dx2); cudaFree(dsm); cudaFree(dld); cudaFree(mem1); cudaFree(mem2);
   }
 
+  // ---- Phase G: fused quantize_norm under real conditions: multi-mod ranges, row_mod,
+  // non-zero residual (y + gate), and begin-offset chunked calls. Run-twice bit-identity
+  // over codes/scales/lora_t/norm_out AND the in-place residual writeback into x.
+  {
+    printf("Phase G: quantize_norm multi-mod/residual/begin determinism\n");
+    const int M = 29160, K = 5376, rank = 32, group = 256, groups = K / group, nmod = 3;
+    std::vector<__nv_bfloat16> hx(size_t(M) * K), hy(size_t(M) * K);
+    for (auto& v : hx) v = __float2bfloat16_rn(float(int(rnd() % 2000) - 1000) / 250.0f);
+    for (auto& v : hy) v = __float2bfloat16_rn(float(int(rnd() % 2000) - 1000) / 250.0f);
+    void *dx1, *dx2, *dy, *dgate, *dw1, *dsc, *dsh, *dsm, *dld, *so1, *so2, *mem1, *mem2, *dranges, *drowmod;
+    CK(cudaMalloc(&dx1, hx.size() * 2));
+    CK(cudaMalloc(&dx2, hx.size() * 2));
+    CK(cudaMalloc(&dy, hy.size() * 2));
+    CK(cudaMalloc(&dgate, size_t(nmod) * K * sizeof(float)));
+    CK(cudaMalloc(&dw1, size_t(K) * 2));
+    CK(cudaMalloc(&dsc, size_t(nmod) * K * sizeof(float)));
+    CK(cudaMalloc(&dsh, size_t(nmod) * K * sizeof(float)));
+    CK(cudaMalloc(&dsm, size_t(K) * 2));
+    CK(cudaMalloc(&dld, size_t(rank) * K * 2));
+    CK(cudaMalloc(&so1, hx.size() * 2));
+    CK(cudaMalloc(&so2, hx.size() * 2));
+    CK(cudaMalloc(&mem1, size_t(384) << 20));
+    CK(cudaMalloc(&mem2, size_t(384) << 20));
+    CK(cudaMalloc(&dranges, 3 * sizeof(h3::norm::Range)));
+    CK(cudaMalloc(&drowmod, size_t(M) * sizeof(std::int32_t)));
+    CK(cudaMemcpy(dy, hy.data(), hy.size() * 2, cudaMemcpyHostToDevice));
+    {
+      std::vector<__nv_bfloat16> ones(K, __float2bfloat16_rn(1.0f)), sm(K);
+      std::vector<float> sc(size_t(nmod) * K), sh(size_t(nmod) * K), gt(size_t(nmod) * K);
+      std::vector<__nv_bfloat16> ld(size_t(rank) * K);
+      std::vector<h3::norm::Range> rg{{0, 10000, 0}, {10000, 20000, 1}, {20000, M, 2}};
+      std::vector<std::int32_t> rm(M);
+      for (int i = 0; i < M; ++i) rm[i] = i < 10000 ? 0 : (i < 20000 ? 1 : 2);
+      for (auto& v : sm) v = __float2bfloat16_rn(0.9f + float(rnd() % 200) * 0.001f);
+      for (auto& v : ld) v = __float2bfloat16_rn(float(int(rnd() % 200) - 100) * 0.0005f);
+      for (auto& v : sc) v = float(int(rnd() % 200) - 100) * 0.001f;
+      for (auto& v : sh) v = float(int(rnd() % 200) - 100) * 0.005f;
+      for (auto& v : gt) v = float(int(rnd() % 200) - 100) * 0.01f;
+      CK(cudaMemcpy(dw1, ones.data(), size_t(K) * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dsm, sm.data(), size_t(K) * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dld, ld.data(), ld.size() * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dsc, sc.data(), sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dsh, sh.data(), sh.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dgate, gt.data(), gt.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dranges, rg.data(), rg.size() * sizeof(h3::norm::Range), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(drowmod, rm.data(), rm.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+    }
+    Weight w{};
+    w.rows = 28672, w.cols = K, w.group_size = group, w.rank = rank;
+    w.smooth_scale = static_cast<const __nv_bfloat16*>(dsm);
+    w.lora_down = static_cast<const __nv_bfloat16*>(dld);
+
+    auto run_case = [&](const char* name, const Norm& nrm, int begin, int rows) {
+      CK(cudaMemcpy(dx1, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dx2, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+      Coded c1 = w4a8::quantize_norm(nrm, static_cast<__nv_bfloat16*>(dx1), begin, rows, K, w, mem1,
+                                     static_cast<__nv_bfloat16*>(so1), s);
+      CK(cudaStreamSynchronize(s));
+      Coded c2 = w4a8::quantize_norm(nrm, static_cast<__nv_bfloat16*>(dx2), begin, rows, K, w, mem2,
+                                     static_cast<__nv_bfloat16*>(so2), s);
+      CK(cudaStreamSynchronize(s));
+      printf("  case %s begin=%d rows=%d scale_stride=%d/%d\n", name, begin, rows, c1.scale_stride, c2.scale_stride);
+      char b1[64], b2[64], b3[64], b4[64], b5[64];
+      snprintf(b1, sizeof b1, "%s codes", name);
+      snprintf(b2, sizeof b2, "%s scales", name);
+      snprintf(b3, sizeof b3, "%s lora_t", name);
+      snprintf(b4, sizeof b4, "%s norm_out", name);
+      snprintf(b5, sizeof b5, "%s x-writeback", name);
+      failures += cmp_bytes(c1.codes, c2.codes, size_t(rows) * K, b1) != 0;
+      failures += cmp_bytes(c1.group_scale, c2.group_scale, size_t(groups) * c1.scale_stride * 2, b2) != 0;
+      failures += cmp_bytes(c1.lora_t, c2.lora_t, size_t(rows) * rank * 2, b3) != 0;
+      failures += cmp_bytes(so1, so2, size_t(rows) * K * 2, b4) != 0;
+      failures += cmp_bytes(dx1, dx2, hx.size() * 2, b5) != 0;
+    };
+
+    Norm base{};
+    base.weight = static_cast<const __nv_bfloat16*>(dw1);
+    base.eps = 1e-6f;
+    base.scale = static_cast<const float*>(dsc);
+    base.shift = static_cast<const float*>(dsh);
+    base.stride = K;
+    base.residual = Residual{static_cast<const __nv_bfloat16*>(dy), static_cast<const float*>(dgate)};
+
+    {  // G1: ranges path (multi-mod), full rows
+      Norm nrm = base;
+      nrm.ranges = static_cast<const h3::norm::Range*>(dranges);
+      nrm.count = 3;
+      run_case("G1 ranges", nrm, 0, M);
+    }
+    {  // G2: row_mod path, full rows
+      Norm nrm = base;
+      nrm.ranges = nullptr;
+      nrm.count = 0;
+      nrm.row_mod = static_cast<const std::int32_t*>(drowmod);
+      run_case("G2 row_mod", nrm, 0, M);
+    }
+    {  // G3: begin-offset chunked call crossing a range boundary
+      Norm nrm = base;
+      nrm.ranges = static_cast<const h3::norm::Range*>(dranges);
+      nrm.count = 3;
+      run_case("G3 begin1000", nrm, 1000, 5000);
+    }
+
+    {  // H1/H2: production variant quantize_norm (no residual, smooth_out=nullptr -> non-g21
+       // fused_q256_lora_down_r32_kernel<1,1,0,0>, the variant CUPTI shows 600x in renders)
+      auto run_prod = [&](const char* name, const Norm& nrm0) {
+        CK(cudaMemcpy(dx1, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dx2, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        Coded c1 = w4a8::quantize_norm(nrm0, static_cast<__nv_bfloat16*>(dx1), 0, M, K, w, mem1, nullptr, s);
+        CK(cudaStreamSynchronize(s));
+        Coded c2 = w4a8::quantize_norm(nrm0, static_cast<__nv_bfloat16*>(dx2), 0, M, K, w, mem2, nullptr, s);
+        CK(cudaStreamSynchronize(s));
+        printf("  case %s prod-variant scale_stride=%d/%d\n", name, c1.scale_stride, c2.scale_stride);
+        char b1[64], b2[64], b3[64], b4[64];
+        snprintf(b1, sizeof b1, "%s codes", name);
+        snprintf(b2, sizeof b2, "%s scales", name);
+        snprintf(b3, sizeof b3, "%s lora_t", name);
+        snprintf(b4, sizeof b4, "%s x", name);
+        failures += cmp_bytes(c1.codes, c2.codes, size_t(M) * K, b1) != 0;
+        failures += cmp_bytes(c1.group_scale, c2.group_scale, size_t(groups) * c1.scale_stride * 2, b2) != 0;
+        failures += cmp_bytes(c1.lora_t, c2.lora_t, size_t(M) * rank * 2, b3) != 0;
+        failures += cmp_bytes(dx1, dx2, hx.size() * 2, b4) != 0;
+      };
+      Norm nrm0 = base;
+      nrm0.residual = std::nullopt;
+      nrm0.ranges = static_cast<const h3::norm::Range*>(dranges);
+      nrm0.count = 3;
+      run_prod("H1 ranges", nrm0);
+      nrm0.ranges = nullptr;
+      nrm0.count = 0;
+      nrm0.row_mod = static_cast<const std::int32_t*>(drowmod);
+      run_prod("H2 row_mod", nrm0);
+    }
+
+    cudaFree(dx1); cudaFree(dx2); cudaFree(dy); cudaFree(dgate); cudaFree(dw1); cudaFree(dsc);
+    cudaFree(dsh); cudaFree(dsm); cudaFree(dld); cudaFree(so1); cudaFree(so2); cudaFree(mem1); cudaFree(mem2);
+    cudaFree(dranges); cudaFree(drowmod);
+  }
+
   printf("\nDET-TEST: %s (%d failing phases)\n", failures ? "FAIL" : "PASS", failures);
   return failures != 0;
 }

@@ -389,3 +389,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   residual path, only single-mod tested in test_det Phase B) and the second
   fused_q256_lora_down variant. `norm::project_kernel` audited clean (per-column threads).
   Next: multi-mod quantize_norm determinism test (Phase G) and/or racecheck.
+- test_det Phase G/H (PASS): fused quantize_norm is bit-deterministic run-twice under
+  multi-mod ranges, row_mod, non-zero residual gate/y (incl. x writeback), begin-offset
+  chunked calls, and in the production non-g21 variant (no residual, smooth_out=nullptr).
+  CUPTI inventory correction: the g21 kernel has ZERO launches in this config; production
+  uses fused_q256_lora_down_r32_kernel<1,1,0,0> (600x) plus the plain variant (800x).
+  fold_smooth_lora_down/transpose_scale are load-time elementwise kernels (audited clean).
+  Still untested in isolation: dense attention with rope + qk-norm + permuted order at
+  73f rows (8820), and GEMM/quantize at 8820-row shapes. Next: Phase I attention-real.
