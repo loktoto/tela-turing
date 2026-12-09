@@ -318,3 +318,9 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   is not in either prefetch or the denominator guard; candidates are the arena/async
   upload path or floating-point atomic reductions elsewhere in the DiT stack.
   The six-step kiss renders at 241 frames are clean and deterministic-looking.
+- Both-prefetches-off isolation (241 frames, coffee): two identical renders still
+  differ (latent stats and frame hashes), and both ghost. The nondeterminism is in
+  neither prefetch. Remaining candidates: arena/async-upload races at large sizes
+  or floating-point atomic reductions (e.g. the qwen3vl attention pooling kernel).
+  CUDA Toolkit install for compute-sanitizer was attempted via winget but requires
+  administrator elevation (UAC cancelled); racecheck remains unavailable here.
