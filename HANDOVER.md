@@ -551,3 +551,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   and pack-stub ablations showing no change, and 16-warp being slower). Next: read
   scores_and_scale for per-iteration address recomputation and hoist offsets; A/B
   same-session with bench_attn. Cross-session timings remain unreliable (+-20%).
+- Stages>=4 dispatch cases added then reverted: bench crashes (0xC0000409) - workspace
+  sizing (dense_bytes/carve) does not support >3 stages; smem itself would fit
+  (~70-87KB). Not pursued: 12x2 ~= 12x3 measured, pipeline depth is not the limiter.
+  Tuning knobs now fully swept (warps/stages/grp/serpentine/prefetch/grid-order/Pv
+  paths): GEMM 87-96 TOPS, attention 84-101 TOPS (session clock variance +-20%
+  dominates small deltas; same-session A/B required). Remaining speed levers are
+  structural: scores_and_scale address hoisting, GEMM mainloop B-stage barrier audit
+  (also the race suspect), or accepting ~231s wall.
