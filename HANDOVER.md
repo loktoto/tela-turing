@@ -441,3 +441,14 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   discipline (store_a got an extra barrier in the A2 fix; store_b asymmetries remain
   to audit). Next: position+value capture for both GEMM and attention flakes at 29160
   in sync-pair mode, then audit the implicated staging path.
+- E5 refuted: ptxas -O2 for w4a8_gemm.cu did NOT fix the hunt (rerun flaked: M1 5 hashes,
+  C1 1/24, attn 2 hashes; renders still diverge) and costs ~20% speed. Reverted to -O3.
+- E6 direct-global SVD (no smem staging, both plain and dual): CPU-ref correct
+  (test_svd plain+swiglu PASS) and plain-path hunt clean in 2 sessions, but dual path
+  flaked once (C3 2 hashes) and DiT slows ~50% (34.3s vs 22.7s @73f). Too slow to keep;
+  smem staging restored. E7 (plain C++ stores for issue) still flaked (9 hashes), so
+  the race is not the asm store path. Remaining suspects: ldmatrix fragment reads in
+  mma_bf16_stage_r32, or fence semantics between st.shared writes and ldmatrix reads.
+  Next diagnostics: E8 __threadfence_block() before MMA reads; E9 scalar smem fragment
+  assembly bypassing ldmatrix. W2 render died silently mid-DiT once (no CUDA error text);
+  W1 with same binary completed - treat as transient unless it recurs.
