@@ -536,3 +536,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   staging/latency bound (sync cp.async fallback loads). All cross-session timing
   comparisons are unreliable on this GPU (thermal clock variance +-20%); future A/B
   must interleave variants within one session (serpentine script pattern).
+- Attention grid-order A/B (same session, bench_attn @29160): original dim3(row_blocks,
+  heads) median 243.7ms vs swapped dim3(heads, row_blocks) 246.8ms - original wins by
+  ~1.3%, kept (already head-grouped scheduling; K/V L2 reuse already ordered). Stages=4
+  crashes (smem >96KB optin, invalid config - skip). Attention remains staging-latency
+  bound at ~84-100 TOPS depending on clock session; GEMM 87-96 TOPS. Tuning knobs are
+  exhausted (shapes/grp/serpentine/prefetch/swizzle all swept); reaching DiT <=108s
+  needs structural kernel work beyond this session's remaining budget.
