@@ -311,3 +311,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   path (GEMM prefetch, arena/async uploads, or atomic reductions are candidates).
   At 73 frames the same builds are bit-identical. compute-sanitizer is not installed
   on this machine and Nsight Compute (winget) does not include racecheck.
+- GEMM prefetch isolation at 241 frames (coffee prompt): with the w4a8 register
+  prefetch OFF, two identical renders still differ in latent stats and frame hashes,
+  and both show the smoky ghosting. Combined with the attention-prefetch and
+  ClampDen A/B results (all bit-identical at 73 frames), the long-clip nondeterminism
+  is not in either prefetch or the denominator guard; candidates are the arena/async
+  upload path or floating-point atomic reductions elsewhere in the DiT stack.
+  The six-step kiss renders at 241 frames are clean and deterministic-looking.
