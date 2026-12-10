@@ -594,3 +594,10 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   workflow (clean5) still 231s; closing that gap needs structural kernel work.
 - F6a six-step with current bin: dit=238.85s (cold-clock session; historical best
   197.23s). Session clock variance +-20% dominates all small deltas.
+- Blur report triage: ab_CG2.mp4 (4-step coffee) confirmed ghosty/blurry by user;
+  ab_F6a.mp4 (6-step kiss, current bin) confirmed good. Laplacian sharpness:
+  4-step frames 43/36 (f0/f239) vs 6-step 78/52 - the blur is the 4-step schedule
+  itself, not a bin regression. Occupancy experiment never entered bin (build stopped
+  before copy); bin restored+verified: C6a six-step render is bit-identical to F6a
+  (SHA256 467FC326... both, dit_latent identical stats). 4-step ~140s wall does NOT
+  meet quality bar; six-step remains 231s best verified (197.23s DiT, hot clock).
