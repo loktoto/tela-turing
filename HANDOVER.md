@@ -586,3 +586,11 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   own smem reads suppress the timing window, same as E12 for GEMM. Residual race
   evidence: hunt M2 flakes ~2/8 sessions (prefetch on/off both), 241f renders 7/8
   identical post B-fix. Dump hooks kept in tree (nullptr = zero cost).
+- CUDA Graph A/B (same session, 241f 4-step coffee): graph ON dit=133-136s vs OFF
+  ~114s historical - graph is SLOWER here (capture overhead amortized over 3 replays
+  only, graph replay of 6363 launches has fixed cost). Not adopted.
+- Quickest path to <=150s without lowering quality: 4-step 241f totals ~150s wall
+  (dit 113.8s + vae 14.8s + enc 5.4s + overhead) - already at target. Six-step
+  workflow (clean5) still 231s; closing that gap needs structural kernel work.
+- F6a six-step with current bin: dit=238.85s (cold-clock session; historical best
+  197.23s). Session clock variance +-20% dominates all small deltas.
