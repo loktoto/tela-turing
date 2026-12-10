@@ -580,3 +580,9 @@ recovers from, at the cost of a second DiT pass (~130 s). Arena zeroing did not 
   (bin verified). Racecheck on single attention launch @29160 running in background
   (sh_25ce14ada001ZKWHn05hA5F3GH, log race29a.log) - result pending. B-off fix remains
   the main determinism win (73f bit-identical, 241f 7/8 identical).
+- Racecheck @29160 attention: 0 hazards (all four sanitizers clean at production shape
+  for GEMM+attention). Attention stage-dump (E13-attn: per-block K/V+scales smem
+  checksum, back-to-back launches): 144 launches clean across 6 sessions - the dump's
+  own smem reads suppress the timing window, same as E12 for GEMM. Residual race
+  evidence: hunt M2 flakes ~2/8 sessions (prefetch on/off both), 241f renders 7/8
+  identical post B-fix. Dump hooks kept in tree (nullptr = zero cost).

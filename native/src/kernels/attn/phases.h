@@ -74,6 +74,9 @@ void prepare_dense(Path path, const Source& src, const std::int32_t* order, int 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                Shape shape, __nv_bfloat16* out, cudaStream_t stream);
 
+// DIAG: per-block attend stage checksum sink for nondeterminism hunts (nullptr disables).
+void set_attn_dbg_hash_ptr(unsigned long long*);
+
 void prepare_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                             Fp4PvMode pv_mode, cudaStream_t stream);
 void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,

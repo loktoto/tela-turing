@@ -20,6 +20,11 @@ constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
 
 using namespace h3::attn::ptx;
 
+unsigned long long*& attn_dbg_hash_ptr() {  // DIAG
+  static unsigned long long* p = nullptr;
+  return p;
+}
+
 struct PvF16 {
   static constexpr float pv_tau = -11.0f, limit = 32768.f;
   static constexpr int v_bytes = tile * head_dim * 2;
@@ -259,6 +264,7 @@ struct Params {
   float pv_tau;
   float pv_eps;
   bool reverse_kv;
+  unsigned long long* dbg_hash = nullptr;  // DIAG
 };
 
 template <bool PairQk>
@@ -630,6 +636,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
     float c[2] = {-INFINITY, -INFINITY};
+    unsigned long long dbg_h = 1469598103934665603ull;  // DIAG
     int slot = 0, next = stages - 1;
     for (int j = 0; j < p.tiles; ++j) {
       cp_wait<stages - 2>();
@@ -638,6 +645,19 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       const bool has_next = (j + stages - 1 < p.tiles);
       if (has_next) load_next();
       cp_commit();
+      if (tid == 0 && p.dbg_hash) {  // DIAG: hash current stage slot
+        const unsigned short* sp = reinterpret_cast<const unsigned short*>(smem + slot * S::stage);
+        for (int i = 0; i < S::stage / 2; ++i) {
+          dbg_h ^= sp[i];
+          dbg_h *= 1099511628211ull;
+        }
+        const unsigned short* sq =
+            reinterpret_cast<const unsigned short*>(smem + S::scales + slot * S::per_stage);
+        for (int i = 0; i < S::per_stage / 2; ++i) {
+          dbg_h ^= sq[i];
+          dbg_h *= 1099511628211ull;
+        }
+      }
       next = next + 1 == stages ? 0 : next + 1;
       const uint32_t kt = base + slot * S::stage;
       const unsigned char* scales = smem + S::scales + slot * S::per_stage;
@@ -691,6 +711,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     h3::kernels::pdl_launch_dependents();
     // ClampDen: an all-skipped row leaves l == 0, and 1/0 * 0 is NaN, which the VAE then spreads
     // across the whole frame. The VAE's own attention already guards this; dense did not.
+    if (tid == 0 && p.dbg_hash) p.dbg_hash[blockIdx.y * gridDim.x + blockIdx.x] = dbg_h;  // DIAG
     store_dense_output<true, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.heads, p.order, p.out,
                                      [&](int d) { return Pv::v_scale2(p.ops, h, d); });
   }
@@ -701,11 +722,16 @@ void launch(const Params& p, cudaStream_t stream) {
   constexpr int bytes = Smem<Pv, stages>::bytes;
   configure_smem<attend_dense<Pv, warps, stages>>(bytes);
   const dim3 grid((p.rows + warps * 16 - 1) / (warps * 16), p.heads);
-  attend_dense<Pv, warps, stages><<<grid, warps * 32, bytes, stream>>>(p);
+  Params q = p;
+  q.dbg_hash = attn_dbg_hash_ptr();
+  attend_dense<Pv, warps, stages><<<grid, warps * 32, bytes, stream>>>(q);
   CUDA_CHECK(cudaGetLastError());
 }
 
 }
+
+// DIAG: test hook for per-block stage checksums (nullptr disables).
+void set_attn_dbg_hash_ptr(unsigned long long* p) { attn_dbg_hash_ptr() = p; }
 
 #if !defined(H3_HAVE_SM120_ARCH)
 Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
