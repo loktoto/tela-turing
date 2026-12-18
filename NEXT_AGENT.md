@@ -170,8 +170,10 @@ not viable, report that rather than shipping the blurry four-step clip.
   long experiments; an interrupted A/B left the tree dirty once.
 - Sanitizer: `CUDA_PATH=D:\Tela\_src\sanitizer_pkg\nvidia\cu13`, put
   `bin\x86_64` on PATH; registry keys already enabled. racecheck @29160 > 1 h.
-- GitHub push: serve the repo locally
-  (`Set-Location D:\Tela\_src\tela; D:\Tela\python_embeded\python.exe -m http.server 8899`)
+- GitHub push: serve the repo locally, **detached** so it survives shell-job
+  teardown (a foreground server whose job dies leaves a listener that hangs on
+  the broken stdout pipe):
+  `Start-Process D:\Tela\python_embeded\python.exe -ArgumentList '-m','http.server','8899' -WorkingDirectory D:\Tela\_src\tela -WindowStyle Hidden -RedirectStandardOutput D:\Tela\_src\http8899.out.log -RedirectStandardError D:\Tela\_src\http8899.err.log`
   then `tools.github.push_files` to `loktoto/tela-turing`. Latest source
   mirror commit before this handover: `02fb420` (HANDOVER-only commits after).
 
