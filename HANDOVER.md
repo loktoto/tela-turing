@@ -1,13 +1,19 @@
 # Handover — tela on RTX 2080 Ti (sm_75)
 
+> **18 Dec 2026 — handing over.** Read `NEXT_AGENT.md` first: it is the short,
+> authoritative brief (mission, current verified state, exact commands, what is
+> ruled out, remaining options). The sections below are the chronological
+> measurement log and contain older, superseded targets.
+
 ## Current workflow, 9 December 2026
 
 Use `D:\Tela\Render-480p.cmd` for normal motion. It runs the local six-step
 Pika Flex Ref2VA preset, generates 243 frames at 864×480, then keeps the first
 240 at 24 fps. The result is silent and exactly ten seconds long. See
-`D:\Tela\CLEAN-480P.md` for commands. The user's target is now **100 seconds
-end to end with normal motion and preserved quality**. Exclude slowed or
-interpolated clips from this target. The optional `--fast` and `--smooth`
+`D:\Tela\CLEAN-480P.md` for commands. The current target is **150 seconds
+end to end** with normal motion and preserved quality (an earlier note said
+100 s; superseded — see `NEXT_AGENT.md`). Exclude slowed or interpolated clips
+from this target. The optional `--fast` and `--smooth`
 modes stretch a 73-frame take and are only previews.
 
 The old assessment of `ppg_120.png` below was wrong. The face, shoulders and
